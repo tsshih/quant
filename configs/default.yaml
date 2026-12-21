@@ -1,0 +1,44 @@
+experiment: {name: multifactor_v1, seed: 42}
+data: {provider: finmind, storage: parquet, path: ./data}
+backtest:
+  start_date: "2015-01-01"
+  end_date: null
+  initial_capital: 1000000
+  benchmark: "0050"
+  rebalance: weekly
+universe:
+  markets: [TWSE, TPEX]
+  min_listing_days: 252
+  min_price: 10
+  min_avg_turnover: 50000000
+  turnover_window: 20
+factors:
+  normalization: percentile_rank
+  missing_policy: exclude
+  winsorize: null
+  items:
+    - {id: mom_60, name: momentum, window: 60, weight: 0.3}
+    - {id: revenue_yoy, name: revenue_yoy, weight: 0.3}
+    - {id: roe, name: roe, weight: 0.2}
+    - {id: pe, name: pe, weight: 0.2}
+strategy: {type: ranking, top_k: 10, exit_rank: 15}
+portfolio:
+  weighting: equal
+  max_positions: 10
+  max_position_weight: 0.10
+  max_industry_weight: 0.30
+  cash_reserve: 0.0
+  leverage: 1.0
+execution:
+  price: next_open
+  lot_size: 1000
+  commission_rate: 0.001425
+  commission_discount: 0.6
+  min_commission: 20
+  sell_tax: 0.003
+  slippage: 0.0005
+analysis:
+  forward_periods: [1, 5, 10, 20, 60]
+  quantiles: 5
+  annualization_days: 252
+  risk_free_rate: 0.0

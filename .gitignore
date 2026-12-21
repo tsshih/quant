@@ -1,0 +1,40 @@
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local market data, caches, and backtest outputs
+data/
+outputs/
+*.parquet
+*.duckdb
+*.duckdb.wal
+
+# Secrets and local environment overrides
+.env
+.env.*
+*.key
+*.pem
+secrets/
+
+# Notebooks checkpoints & OS/editor noise
+.ipynb_checkpoints/
+.DS_Store
+.vscode/
+.idea/
