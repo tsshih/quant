@@ -9,11 +9,17 @@ description = "Taiwan equity quantitative research and backtesting framework (V0
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "duckdb>=1.1.0",
     "numpy>=1.26.0",
     "pandas>=2.2.0",
+    "pyarrow>=18.0.0",
     "pydantic>=2.8.0",
     "pyyaml>=6.0.1",
+    "typer>=0.15.0",
 ]
+
+[project.scripts]
+twquant = "twquant.cli:app"
 
 [dependency-groups]
 dev = [
@@ -30,6 +36,7 @@ pythonpath = ["."]
 addopts = ["-ra", "--strict-markers"]
 markers = [
     "synthetic: tests using deterministic synthetic market data fixtures",
+    "live: live integration tests requiring network access to market APIs (disabled by default)",
 ]
 
 [tool.ruff]

@@ -17,18 +17,28 @@
 
 ## 2. 模組責任與依賴方向
 
-### 2.1 P0 套件結構（src-layout）
+### 2.1 套件結構（src-layout，截至 P1.2A）
 
 ```text
 src/twquant/
-├── __init__.py       # 公開套件版本與核心匯出（掛載 NullHandler，無副作用）
-├── config.py         # Pydantic v2 嚴格設定模型與 YAML safe_load 載入器
-├── domain.py         # 不可變核心領域型別與時間語意不變量
-├── interfaces.py     # 第 4 節模組邊界之 Protocol 介面與分析容器
-└── logging.py        # 標準 logging 基礎設施（Asia/Taipei 時間戳）
+├── __init__.py            # 公開套件版本與核心匯出（掛載 NullHandler，無副作用）
+├── cli.py                 # P1.2A Typer CLI（download, update, inventory, validate-data, inspect）
+├── config.py              # Pydantic v2 嚴格設定模型與 YAML safe_load 載入器
+├── domain.py              # 不可變核心領域型別與時間語意不變量（O(1) CoW 隔離）
+├── interfaces.py          # 第 4 節模組邊界之 Protocol 介面與分析容器
+├── logging.py             # 標準 logging 基礎設施（Asia/Taipei 時間戳）
+└── data/                  # P1 資料層（Parquet + DuckDB + PIT Loader）
+    ├── __init__.py
+    ├── schemas.py         # 標準資料集名稱、TradingStatus、主鍵、時區契約與密鑰遮罩
+    ├── calendar.py        # TaiwanTradingCalendar（官方 FMTQIK 交易日、市場交易日 lookback）
+    ├── storage.py         # ParquetDuckDBStorage（RAW 原樣保留、PROCESSED 冪等 upsert、watermarks）
+    ├── providers.py       # FinMind / TWSE / TPEx / OfficialSecurityMaster / InMemoryDataProvider（含退避重試與來源能力矩陣）
+    ├── sync.py            # DataSyncPipeline（原樣 RAW、冪等 PROCESSED、按標的批次與水位增量更新）
+    ├── validator.py       # DataValidator（OHLC、±Inf、VWAP 單位、停牌、IPO/下市界線、PIT 與缺口）
+    └── loader.py          # PointInTimeDataLoader（離線 DuckDB 查詢與防存活者偏差）
 ```
 
-> 依 SPEC P0 合約，不預先建立 P1～P6 的空目錄或假實作 CLI；後續階段再依既有介面擴充 `data/`, `universe/`, `factors/`, `strategies/`, `portfolio/`, `execution/`, `analysis/`, `reporting/`, `backtest/`, `cli.py`。
+> 仍不為 P2～P6 未實作模組預建空目錄或假實作；後續階段再依既有介面擴充 `universe/`, `factors/`, `strategies/`, `portfolio/`, `execution/`, `analysis/`, `reporting/`, `backtest/`。
 
 ### 2.2 依賴方向（Dependency Direction）
 
@@ -69,7 +79,7 @@ flowchart TD
 | `config` | `load_config(path) -> AppConfig` | 載入與驗證 YAML 設定、拒絕未知欄位與不合理參數、產出設定 hash |
 | `domain` | `MarketSnapshot`, `MarketDataView`, `Position`, `PortfolioState`, `Order`, `Fill`, `BacktestResult`, `CorporateAction` | 定義強型別不可變領域容器與財務／時間不變量 |
 | `data` | `DataProvider`, `DataStorage`, `TradingCalendar`, `MarketDataLoader` | 下載原始資料、版本化落地、交易日曆與 `as_of` 時間隔離檢視 |
-| `universe` | `UniverseFilter` | 依當下快照篩選合格普通股 `pd.Index` |
+| `universe` | `UniverseFilter` | 依 PIT `MarketDataView` 篩選合格普通股 `pd.Index`（支援 20 日均成交金額、252 日上市天數、最新收盤價與歷史上市狀態，禁止直連 Provider/Storage/DuckDB） |
 | `factors` | `Factor`, `FactorEngine` | 以 `MarketDataView` 計算單因子，在合格股票內標準化與加權 |
 | `strategies` | `Strategy` | 依分數與既有持股輸出有序目標名單（含保留排名規則） |
 | `portfolio` | `PortfolioConstructor`, `RiskModel`, `AccountingEngine` | 目標權重配置、集中度／現金限制與帳務／公司行動更新 |
@@ -80,22 +90,52 @@ flowchart TD
 
 ---
 
-## 3. 時間語意（Time Semantics）
+## 3. 時間語意（Time Semantics）與時區契約
 
-所有領域時間戳皆強制使用 **`Asia/Taipei` (`UTC+08:00`)** 的 timezone-aware `datetime`：
-- 傳入 naive `datetime`（無 `tzinfo`）一律拋出 `ValueError`，禁止隱性假設為本地或 UTC 時間。
-- 傳入其他時區的 aware `datetime` 會安全正規化至 `Asia/Taipei`。
+所有領域與處理層時間戳皆強制使用 **`Asia/Taipei` (`UTC+08:00`)** 的 timezone-aware `datetime`：
 
-框架嚴格區分五種時間點：
+### 3.1 明確時區處理規則（`normalize_timestamp_series` / `ensure_taipei_datetime`）
 
-1. **`available_at`（資料可用時間）**：該筆行情、財報、營收或公司行動公告可供交易決策使用的最早時間。
-   - 若基本面僅有公告日期（無精確時間），依 SPEC 第 6 節須推延至「下一個交易日」才可用（例如下一個交易日開盤 `09:00:00+08:00`）。
-   - 未知公告日時禁止以 `period_end` 替代。
-   - `MarketSnapshot` 與 `MarketDataView` 強制檢查 `available_at <= as_of`，且 `fundamentals` 每一列皆須具備非空 `available_at <= as_of`。
-2. **`decision_time`（決策時間 / `as_of`）**：策略計算訊號與決定目標持股的時間，通常為交易日 $T$ 收盤（`13:30:00+08:00`）。
-3. **`order_time`（下單時間）**：依據決策產出待執行訂單的時間，強制滿足 `order_time >= decision_time`。
-4. **`execution_time`（成交／拒單時間）**：模擬撮合發生時間，於 V0.1 預設為 $T+1$ 開盤（`09:00:00+08:00`）。`Fill` 強制滿足 **`decision_time <= order_time < execution_time`**，於型別層直接杜絕同收盤前視成交。
-5. **`valuation_time`（估值時間）**：`Position` 與 `PortfolioState` 依當下市價計算淨值（NAV）的時間，通常為交易日收盤（`13:30:00+08:00`）。
+| 輸入類型 | 處理規則 |
+|---|---|
+| **Naive `datetime` / naive `datetime64` / 無時區偏移字串** | 預設一律拋出 `ValueError`，**嚴禁靜默視為 UTC（避免本地時間偏移 +8 小時）**。僅於供應商邊界顯式宣告 `source_tz` 合約時方得在地化轉換。 |
+| **UTC `datetime`（含 `Z` / `+00:00`）** | 視為明確絕對時刻，精確轉換為 `Asia/Taipei`（`+08:00`）。 |
+| **`Asia/Taipei` `datetime`（`+08:00`）** | 原樣保留，零偏移。 |
+| **Date-only 值（`datetime.date` / `YYYY-MM-DD`）** | 於日期欄位維持 `datetime.date`；於 `timestamp_columns` 直接拒絕。基本面 date-only `published_at` 於 `DataSyncPipeline` 轉為本地台灣午夜 `00:00:00+08:00` 並將 `available_at` 推延至**下一交易日開盤 `09:00:00+08:00`**。 |
+| **Unknown（`None` / `pd.NaT`）** | 保留為具 `Asia/Taipei` 型別之 `pd.NaT`，絕不虛構或回填為 `period_end`，於 PIT 查詢時嚴格排除。 |
+
+### 3.2 時間語意區分
+
+框架嚴格區分資料時間與交易生命週期時間：
+
+1. **`effective_at` / `effective_date`（事件生效時間）**：證券主檔異動、產業分類調整、下市日（`delisting_date`）或公司行動於市場生效之日期／時間。
+   - `delisting_date` 定義為**下市生效日**：`as_of.date() < delisting_date` 時標的屬歷史活躍成員；`as_of.date() >= delisting_date` 起排除於活躍名單。
+   - 未來 `delisting_date > as_of.date()` 在未具明確公告時間戳（`delisting_announced_at <= as_of` / `delisting_available_at <= as_of`）前，於 `PointInTimeDataLoader` 一律採保守遮蔽政策設為 `None`，且 `MarketDataView` / `MarketSnapshot` 直接拒絕未經公告之未來 `delisting_date`。
+2. **`published_at`（公開公告時間）**：財報、月營收或事件正式對外公告時間；未知時保持 `NaT`，絕不以 `period_end` 代填。
+3. **`available_at`（資料可用時間）**：該筆行情、估值、財報、主檔或公司行動可供決策使用的最早時間。
+   - 若僅有公告／快照日期（如 date-only 基本面或 FinMind `TaiwanStockInfo` 快照更新日 `effective_date`），採保守政策設為**下一交易日開盤 `09:00:00+08:00`**（絕不往前追溯生效）。
+   - `PROCESSED` 層所有 PIT 表（`daily_prices`、`total_return_prices`、`valuations`、`fundamentals`、`security_master`、`corporate_actions`）均將 `available_at` 列為必要欄位；`MarketDataView.available_at` 取所有已載入資料集之最大 `available_at`（上限為 `as_of`）。
+4. **`as_of` / `decision_time`（查詢與決策時間）**：策略計算訊號與決定目標持股的點時截止點，通常為交易日 $T$ 收盤（`13:30:00+08:00`）。盤中（`< 13:30:00+08:00`）若當日行情缺少 `available_at` 欄位，`MarketDataView` 與 `MarketSnapshot` 直接拒絕以防前視當日收盤價。
+5. **`order_time`（下單時間）**：依據決策產出待執行訂單的時間，強制滿足 `order_time >= decision_time`。
+6. **`execution_time`（成交／拒單時間）**：模擬撮合發生時間，於 V0.1 預設為 $T+1$ 開盤（`09:00:00+08:00`）。`Fill` 強制滿足 **`decision_time <= order_time < execution_time`**，於型別層直接杜絕同收盤前視成交。
+7. **`valuation_time`（估值時間）**：`Position` 與 `PortfolioState` 依當下市價計算淨值（NAV）的時間，通常為交易日收盤（`13:30:00+08:00`）。
+
+### 3.3 `MarketDataView` / `MarketSnapshot` 所有權、可變性、空資料與 Lookback 語意
+
+- **所有權與防突變（O(1) Copy-on-Write）**：`MarketDataView`（`prices`, `total_return_prices`, `fundamentals`, `valuations`, `security_master`）與 `MarketSnapshot`（`bars`）於建構與每次屬性讀取時，在 pandas >= 3.0 皆以 `df.copy(deep=False)` 產生 O(1) Copy-on-Write 淺層控制代碼（底層緩衝區唯讀共享，無全歷史深拷貝開銷；pandas 2.x 未啟用 CoW 時自動退回深拷貝）。呼叫端或下游因子就地修改 DataFrame 絕無法污染已驗證之領域物件。
+- **空資料集一致性**：`MarketDataView.prices` 永遠為 `pd.DataFrame`（查無資料時為保留欄位結構之空表）；可選表（`total_return_prices`, `fundamentals`, `valuations`, `security_master`）在儲存層不存在時為 `None`，在儲存層存在但 `as_of` 篩選結果為 0 列時為空 `pd.DataFrame`。所有表皆為空時 `view.available_at == view.as_of`。
+- **研究範圍隔離與三層資料語意（Raw / Processed / Research-Eligible）**：
+  - 預設研究市場範圍為 `DEFAULT_RESEARCH_MARKETS = ("TWSE", "TPEX")`。
+  - `StorageTier.RAW` 原樣保留供應商回傳紀錄（禁止靜默刪除或修改異常 OHLC）；`StorageTier.PROCESSED` 完整保留所有紀錄並依歷史 `security_master`（支援多列市場轉板如 `EMERGING -> TWSE`、`TPEX -> TWSE`）標註 `market`、`research_eligible`、`exclusion_reason`、`quarantine_reason` 與 6 態 `trading_status`（`TRADING`, `SUSPENDED`, `NO_TRADE`, `NOT_LISTED`, `DELISTED`, `UNKNOWN`）。無佐證之上市前紀錄標註為 `market="UNKNOWN"`、`research_eligible=False`、`trading_status="NOT_LISTED"`（絕不假設必屬興櫃）。
+  - `PointInTimeDataLoader` 於查詢層過濾 `research_eligible = TRUE` 且 `market IN research_markets`，`MarketDataView` 於領域建構層再次驗證拒絕任何 `research_eligible=False` 或範圍外市場觀測值，確保因子 lookback 窗口絕不混入上市前或興櫃價格（不將此防線完全延後至 `UniverseFilter`）。
+- **驗證狀態聚合（`ValidationStatus`）**：`DataValidator` 分別回報 `raw_row_count`、`row_count`、`eligible_row_count`、`excluded_row_count`、`quarantined_row_count`、`error_count`、`warning_count`、`status`（`PASS` / `WARN` / `FAIL` / `NOT_VERIFIED`）與 `research_ready`。已隔離之範圍外歷史異常保留為可見 `WARNING` 而不誤判有效上市資料不可用；研究資格內資料之任何 OHLC 違反仍強制判定 `ERROR` / `FAIL` / `research_ready=False`。
+- **上市年齡下界與停牌語意**：若官方下市表缺少原始 `listing_date`，保留為 `None` 並由 `assess_listing_age_eligibility()` 依已觀測合格交易日數下界區分 `KNOWN_ELIGIBLE`、`KNOWN_INELIGIBLE` 與 `UNKNOWN`（絕不以首筆行情日冒充 IPO 日）。缺漏交易日與零成交量 `NaN` OHLC 僅在具已確認官方 `trading_halts` 紀錄時方歸類為 `SUSPENDED` / `confirmed_suspension_no_bar`，禁止僅憑缺資料推論停牌或合成 OHLC。
+- **標準成交量與成交金額口徑**：`volume`（`int`）與 `turnover`（`float`，TWD）採全市場每日成交股數（`成交股數`）與成交金額（`成交金額(元)`），對齊 TWSE `STOCK_DAY` 與 TPEx `afterTrading/dailyQuotes`（與 FinMind 100% 精確一致）。
+- **`lookback_days=N` 市場交易日語意**：定義為截至 `as_of` 最新可用之 **`N` 個市場交易日**（依 `TaiwanTradingCalendar.latest_available_trading_day(as_of)` 與 `latest_trading_days(anchor, N)` 計算）：
+  - 交易日收盤後（`>= 13:30+08:00`）：以當日為 `anchor_day`；60 日報酬請求 `lookback_days=61` 可精確取得 61 個有效市場交易日。
+  - 交易日開盤前／盤中（`< 13:30+08:00`）、週末、國定假日：自動回退至前一交易日為 `anchor_day`。
+  - 歷史不足 `N` 日時回傳全部可用交易日（不崩潰）；早於日曆首日時回傳空表。
+  - **單股停牌不視為市場缺日**：市場交易日窗口嚴格由交易日曆界定，不因個別股票停牌而往外延長窗口。
 
 ---
 
@@ -149,3 +189,22 @@ flowchart TD
    - 對策：P4 漲跌停判斷優先採用資料源提供之當日漲跌停價而非寫死 ±10%；盤中零股上線前若啟用零股模擬須註明代理價格假設。
 6. **證券類別稅率差異**
    - 普通股賣出證交稅為 `0.3%`，ETF（如 `0050`）為 `0.1%`；基準報酬與個股交易成本口徑須於 P5 報告中明確揭露。
+
+---
+
+## 6. P1 資料層設計與來源評估（FinMind / TWSE / TPEx）
+
+### 6.1 儲存分層與冪等增量更新
+
+- 本地目錄劃分為 `<data.path>/{raw,processed,cache}/<dataset>/`，每個資料集維護 `_manifest.json`（記錄 `version`、`content_sha256`、`row_count`、`created_at` 及 `source`/`source_version`/`fetched_at`）與版本化 `.parquet`。
+- `ParquetDuckDBStorage.write_raw_snapshot()` 於 `StorageTier.RAW` 原樣保留供應商回傳列（不執行去重與強制型別轉型，並自動過濾所有認證密鑰參數），同時維持同內容雜湊冪等；`upsert_incremental()` 於 `StorageTier.PROCESSED` 依標準主鍵去重並以 `_watermarks.json` 追蹤各標的同步水位（僅於寫入成功後推進水位）。完整管線與來源能力矩陣見 [docs/data/DATA_PIPELINE.md](docs/data/DATA_PIPELINE.md) 與 [docs/data/DATA_SOURCES.md](docs/data/DATA_SOURCES.md)。
+- `FinMindProvider._parse_security_master()` 明確區分快照更新日 `effective_date` 與 IPO `listing_date`（絕不以 `date` 冒充 `listing_date`），完整保留前導零（如 `"0050"`）並保守分類 `etf`、`etn`、`preferred`、`warrant`、`dr`、`fund_or_reit`、`common_stock` 與 `unknown`；缺漏之 `listing_date` 與 `unknown` 類別會由 `DataValidator` 與 `PointInTimeDataLoader` 輸出診斷警告，而非靜默清空股票池。
+- 查詢時透過暫時性記憶體內 `duckdb.connect(":memory:")` 直接讀取目標版本 Parquet 並設定 `TimeZone = 'Asia/Taipei'`，避免持久化 `.duckdb` 檔案鎖定衝突且支援完全離線讀取。`PointInTimeDataLoader` 先透過 PyArrow metadata 檢查必要 PIT 欄位存在性再執行查詢，避免洩漏底層 DuckDB `BinderException`。
+
+### 6.2 FinMind / TWSE / TPEx 評估摘要（同步建置於 `evaluate_data_sources()`）
+
+| 來源 | 歷史範圍 | API 速率限制 | 授權與使用條款 | 主要缺口與阻塞項 |
+|---|---|---|---|---|
+| **FinMind** | 日行情、月營收多數可達 2015 年以前；季報與估值深度依個股與方案而異 | 匿名 ~300 次/時；免費註冊 Token **600 次/時**；更高額度需付費方案 | Python Client 為 Apache-2.0；資料源自 TWSE/TPEx（芬麥數據），免費方案限個人研究，商業轉發須授權 | 1) 免費端點缺乏完整已下市櫃股票與下市結算價；2) `TaiwanStockFinancialStatements` 之 `date` 為財報期末日 `period_end` 而非公告日（實作上嚴禁代填 `available_at`）；3) 財報重編多為覆寫而非完整 PIT 版本 |
+| **TWSE 官方** | `STOCK_DAY` 可查個股歷史月行情，OpenAPI 提供近期彙整表 | 無正式公開配額，連續高頻抓取會遭 IP 限流／封鎖（建議間隔 >= 3–5 秒） | 臺灣證券交易所公開資訊／政府開放資料條款，商業再散布須授權 | 1) 僅含上市股票（不含上櫃）；2) 現行端點偏向活躍上市名單，歷史下市股票易缺漏；3) 採民國年與偶發欄位變動；4) 不直接提供含公告時間戳的 PIT 季報重編 |
+| **TPEx 官方** | 上櫃日行情涵蓋 2015+，歷史端點曾改版 | 無正式公開配額，快速抓取會限流（建議間隔 >= 3–5 秒） | 櫃買中心公開資料條款 | 1) 僅含上櫃股票（需與 TWSE 合併）；2) 歷史下市上櫃標的與結算資訊缺口；3) 舊版端點成交量為「張」且成交金額為「千元」，須顯式正規化為「股」與「元」 |

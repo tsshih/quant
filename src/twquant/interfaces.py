@@ -131,9 +131,14 @@ class MarketDataLoader(Protocol):
 
 @runtime_checkable
 class UniverseFilter(Protocol):
-    """Cross-sectional investable universe filter."""
+    """Cross-sectional investable universe filter operating strictly on a PIT MarketDataView.
 
-    def apply(self, snapshot: MarketSnapshot) -> pd.Index: ...
+    Implementations must compute screening criteria (e.g. 20-day average turnover,
+    252 trading-day listing age, latest close price, and historical listing status)
+    solely from ``view`` without directly accessing DataProvider, DataStorage, or DuckDB.
+    """
+
+    def apply(self, view: MarketDataView) -> pd.Index: ...
 
 
 @runtime_checkable

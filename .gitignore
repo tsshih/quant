@@ -19,9 +19,9 @@ env/
 .coverage
 htmlcov/
 
-# Local market data, caches, and backtest outputs
-data/
-outputs/
+# Local market data, caches, and backtest outputs (anchored to repo root)
+/data/
+/outputs/
 *.parquet
 *.duckdb
 *.duckdb.wal

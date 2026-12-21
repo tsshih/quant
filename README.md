@@ -2,27 +2,84 @@
 
 Taiwan equity quantitative research and backtesting framework (long-only TWSE/TPEx common stocks).
 
-> **Current Phase: P0 (Foundation & Contracts)**
-> P0 establishes the installable package skeleton, strict Pydantic v2 configuration validation, immutable domain data types with `Asia/Taipei` point-in-time semantics, abstract module interfaces (`Protocol`), logging infrastructure, deterministic synthetic market fixtures, and offline unit tests.
+> **Current Phase: Phase 1.2A Completed (Phase 1.2B Pending — NOT yet GO for Phase 2)**
+> - **P0**: Installable package skeleton, strict Pydantic v2 configuration validation, immutable domain data types with `Asia/Taipei` point-in-time semantics and O(1) Copy-on-Write DataFrame safety, abstract `Protocol` interfaces, logging infrastructure, deterministic synthetic market fixtures, and offline unit tests.
+> - **P1.1 (Completed)**: Repaired point-in-time data correctness, `Asia/Taipei` timezone enforcement, `FinMindProvider` security master classification, `UniverseFilter.apply(view: MarketDataView)`, PIT `valuations`, Schema/Validator/Loader alignment, and market-session `lookback_days=N` semantics.
+> - **P1.2A (Completed)**: Implemented real-market data ingestion for `daily_prices`, official TWSE `FMTQIK` `trading_calendar`, and official TWSE/TPEx `security_master` (incl. IPO & delisted metadata), verbatim `RAW` storage, per-symbol `_watermarks.json` incremental updates, hardened `DataValidator`, Typer CLI (`download`, `update`, `inventory`, `validate-data`, `inspect`), and independent 2024 TWSE/TPEx cross-check (all 32/32 audit tests passing).
+> - **P1.2B (Pending)**: Monthly revenue, balance sheet, full corporate actions, forward total-return builder (incl. `0050` total return), daily valuations ingestion, multi-year backfill (`ISSUE-006` remaining), and scalability/Protocol cleanup (`ISSUE-015`, `016`, `019`).
 >
-> **Important Notice**: All market fixtures in P0 are **synthetic** and exist solely for contract, schema, and anti-look-ahead verification. Synthetic data must **never** be used to claim real backtest performance.
+> **Important Notice**: Default `pytest` runs are **100% offline** using synthetic/recorded fixtures and must **never** be used to claim real backtest performance. Live market API tests are opt-in via `--run-live -m live`.
 
 ---
 
-## Quick Start & P0 Verification
+## Quick Start & Verification
 
 Requires Linux / WSL, Python 3.11+, and [`uv`](https://docs.astral.sh/uv/).
-If your environment provides `uv` inside `venv/`, activate it first via `source venv/bin/activate`.
+If your environment provides `uv` inside `venv/`, invoke `./venv/bin/uv` directly (or activate `source venv/bin/activate`).
 
 ```bash
 uv sync
 uv run python -c "from twquant.config import load_config; print(load_config('configs/default.yaml'))"
-uv run pytest -q
+uv run pytest -v
+uv run pytest tests/audit -v
 uv run ruff check .
 uv run ruff format --check .
+
+# Optional opt-in live API integration test (requires network access)
+uv run pytest --run-live -m live -v
 ```
 
-All P0 tests run completely offline without network access, API tokens, or local market data files.
+### Real Market Data CLI (Phase 1.2A)
+
+```bash
+uv run twquant download --symbols 2330,0050 --start 2024-01-01 --end 2024-12-31
+uv run twquant update
+uv run twquant inventory
+uv run twquant validate-data --start 2024-01-01 --end 2024-12-31
+uv run twquant inspect --symbol 2330 --as-of 2024-06-28T18:00:00+08:00 --lookback 20
+```
+
+### P1 Offline Executable Example (Idempotent Sync, PIT Load, Validation & Source Gaps)
+
+```bash
+uv run python -c "
+import tempfile
+from datetime import date, datetime
+from tests.fixtures.synthetic_market import generate_synthetic_market
+from twquant.data import (
+    DataSyncPipeline,
+    DataValidator,
+    DatasetName,
+    InMemoryDataProvider,
+    ParquetDuckDBStorage,
+    PointInTimeDataLoader,
+    TaiwanTradingCalendar,
+)
+from twquant.domain import TAIPEI_TZ
+
+bundle = generate_synthetic_market(seed=42)
+cal = TaiwanTradingCalendar.from_trading_days(bundle.trading_days)
+with tempfile.TemporaryDirectory() as tmp:
+    storage = ParquetDuckDBStorage(tmp)
+    provider = InMemoryDataProvider(
+        {
+            DatasetName.DAILY_PRICES.value: bundle.prices,
+            DatasetName.TOTAL_RETURN_PRICES.value: bundle.total_return_prices,
+            DatasetName.FUNDAMENTALS.value: bundle.fundamentals,
+        },
+        provider_name='finmind',
+    )
+    pipeline = DataSyncPipeline(provider, storage, cal)
+    r1 = pipeline.sync_dataset(DatasetName.DAILY_PRICES, start_date=bundle.trading_days[0], end_date=bundle.trading_days[-1])
+    r2 = pipeline.sync_dataset(DatasetName.DAILY_PRICES, start_date=bundle.trading_days[0], end_date=bundle.trading_days[-1])
+    loader = PointInTimeDataLoader(storage, cal, is_synthetic=True)
+    view = loader.view(datetime.combine(bundle.trading_days[10], cal.market_close(bundle.trading_days[10]).time(), tzinfo=TAIPEI_TZ))
+    report = DataValidator(cal).validate_storage(storage)
+    print(f'sync1_written={r1.processed_written}, sync2_written={r2.processed_written}, pit_rows={len(view.prices)}, valid={report.passed}, source_gaps={len(report.source_gaps)}')
+"
+```
+
+All P0 and P1 tests run completely offline without network access, API tokens, or local market data files.
 
 ---
 
@@ -30,7 +87,7 @@ All P0 tests run completely offline without network access, API tokens, or local
 
 ```text
 .
-├── ARCHITECTURE.md            # Module responsibilities, dependencies, time semantics, risks
+├── ARCHITECTURE.md            # Module responsibilities, dependencies, time semantics, P1 source assessment
 ├── PROGRESS.md                # P0–P6 milestone tracker
 ├── SPEC.md                    # V0.1 specification
 ├── pyproject.toml             # uv / hatchling project & pytest / ruff configuration
@@ -43,13 +100,27 @@ All P0 tests run completely offline without network access, API tokens, or local
 │       ├── config.py          # Strict Pydantic v2 config models & YAML safe_load
 │       ├── domain.py          # Typed immutable domain models & temporal invariants
 │       ├── interfaces.py      # Protocol boundaries for P1–P6 modules
-│       └── logging.py         # Asia/Taipei standard logging utilities
+│       ├── logging.py         # Asia/Taipei standard logging utilities
+│       └── data/              # P1 data layer (Parquet + DuckDB + PIT loader)
+│           ├── __init__.py
+│           ├── calendar.py
+│           ├── loader.py
+│           ├── providers.py
+│           ├── schemas.py
+│           ├── storage.py
+│           ├── sync.py
+│           └── validator.py
 └── tests/
     ├── conftest.py            # Session-level offline pytest fixtures
     ├── fixtures/
     │   └── synthetic_market.py  # Fixed-seed synthetic market (halt, gap, dividend, delayed filing)
     └── unit/
         ├── test_config.py
+        ├── test_data_calendar.py
+        ├── test_data_loader.py
+        ├── test_data_providers.py
+        ├── test_data_storage_and_sync.py
+        ├── test_data_validator.py
         ├── test_domain.py
         ├── test_imports.py
         ├── test_interfaces.py
@@ -61,5 +132,10 @@ All P0 tests run completely offline without network access, API tokens, or local
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): Module boundaries, dependency direction, time semantics (`available_at`, `decision_time`, `order_time`, `execution_time`, `valuation_time`), design assumptions, and Taiwan data limitations.
+- [ARCHITECTURE.md](ARCHITECTURE.md): Module boundaries, dependency direction, temporal/timezone contract, CoW mutability semantics, lookback semantics.
 - [PROGRESS.md](PROGRESS.md): Phase-by-phase implementation progress from P0 through P6.
+- [docs/data/DATA_SOURCES.md](docs/data/DATA_SOURCES.md): Verified FinMind / TWSE / TPEx capability matrix, endpoints, limits, and licensing.
+- [docs/data/DATA_PIPELINE.md](docs/data/DATA_PIPELINE.md): Raw/processed storage, watermarks, trading status taxonomy, and CLI guide.
+- [docs/audit/P0_P1_AUDIT.md](docs/audit/P0_P1_AUDIT.md): Original independent P0/P1 audit report (preserved untouched).
+- [docs/audit/P1_1_RESOLUTION.md](docs/audit/P1_1_RESOLUTION.md): Phase 1.1 issue-by-issue resolution report.
+- [docs/audit/P1_2A_REAL_DATA_INVENTORY.md](docs/audit/P1_2A_REAL_DATA_INVENTORY.md), [docs/audit/P1_2A_VALIDATION.md](docs/audit/P1_2A_VALIDATION.md), [docs/audit/P1_2A_CROSS_CHECK.md](docs/audit/P1_2A_CROSS_CHECK.md): Phase 1.2A real 2024 dataset inventory, validation findings, and independent TWSE/TPEx cross-check.

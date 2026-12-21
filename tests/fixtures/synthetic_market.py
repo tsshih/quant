@@ -74,26 +74,59 @@ class SyntheticMarketBundle:
     fundamentals: pd.DataFrame
     security_master: pd.DataFrame
     corporate_actions: tuple[CorporateAction, ...]
+    valuations: pd.DataFrame = None  # type: ignore[assignment]
     currency: Currency = Currency.TWD
     is_synthetic: bool = True
 
     def build_view(self, as_of: datetime) -> MarketDataView:
         """Construct a PIT-enforced MarketDataView strictly capped at ``as_of``."""
         cutoff = as_of.astimezone(TAIPEI_TZ)
+        cutoff_date = cutoff.date()
         prices_pit = self.prices[
-            (self.prices["date"] <= cutoff.date()) & (self.prices["available_at"] <= cutoff)
+            (self.prices["date"] <= cutoff_date) & (self.prices["available_at"] <= cutoff)
         ].copy()
         tr_pit = self.total_return_prices[
-            (self.total_return_prices["date"] <= cutoff.date())
+            (self.total_return_prices["date"] <= cutoff_date)
             & (self.total_return_prices["available_at"] <= cutoff)
         ].copy()
         fund_pit = self.fundamentals[self.fundamentals["available_at"] <= cutoff].copy()
+        val_pit: pd.DataFrame | None = None
+        if self.valuations is not None:
+            val_pit = self.valuations[
+                (self.valuations["date"] <= cutoff_date)
+                & (self.valuations["available_at"] <= cutoff)
+            ].copy()
+
+        sm_pit = self.security_master[
+            (self.security_master["effective_date"] <= cutoff_date)
+            & (self.security_master["available_at"] <= cutoff)
+        ].copy()
+        if not sm_pit.empty:
+            sm_pit = sm_pit.drop_duplicates(subset=["symbol"], keep="last")
+            listed_ok = sm_pit["listing_date"].map(
+                lambda d: d is None or pd.isna(d) or d <= cutoff_date
+            )
+            not_delisted = sm_pit["delisting_date"].map(
+                lambda d: d is None or pd.isna(d) or d > cutoff_date
+            )
+            sm_pit = sm_pit[listed_ok & not_delisted].copy()
+            sm_pit["delisting_date"] = sm_pit["delisting_date"].map(
+                lambda d: None if (d is None or pd.isna(d) or d > cutoff_date) else d
+            )
+
         actions_pit = tuple(a for a in self.corporate_actions if a.available_at <= cutoff)
 
-        available_candidates = [cutoff]
-        if not prices_pit.empty:
-            available_candidates.append(prices_pit["available_at"].max().to_pydatetime())
-        latest_available = min(cutoff, max(available_candidates))
+        available_candidates: list[datetime] = []
+        for frame in (prices_pit, tr_pit, fund_pit, val_pit, sm_pit):
+            if frame is not None and not frame.empty and "available_at" in frame.columns:
+                max_ts = frame["available_at"].dropna().max()
+                if max_ts is not None and not pd.isna(max_ts):
+                    available_candidates.append(max_ts.to_pydatetime().astimezone(TAIPEI_TZ))
+        for action in actions_pit:
+            available_candidates.append(action.available_at)
+        latest_available = (
+            min(cutoff, max(available_candidates)) if available_candidates else cutoff
+        )
 
         return MarketDataView(
             as_of=cutoff,
@@ -101,7 +134,8 @@ class SyntheticMarketBundle:
             prices=prices_pit.reset_index(drop=True),
             total_return_prices=tr_pit.reset_index(drop=True),
             fundamentals=fund_pit.reset_index(drop=True),
-            security_master=self.security_master.copy(),
+            valuations=val_pit.reset_index(drop=True) if val_pit is not None else None,
+            security_master=sm_pit.reset_index(drop=True),
             corporate_actions=actions_pit,
             currency=self.currency,
             is_synthetic=True,
@@ -342,6 +376,8 @@ def generate_synthetic_market(
     )
     fundamentals_df["revision"] = fundamentals_df["revision"].astype("int64")
 
+    sm_eff_date = trading_days[0]
+    sm_avail_at = taipei_dt(trading_days[0], MARKET_OPEN_TIME)
     security_master_df = pd.DataFrame(
         [
             {
@@ -351,10 +387,33 @@ def generate_synthetic_market(
                 "security_type": security_types[sym],
                 "listing_date": date(2015, 1, 5),
                 "delisting_date": None,
+                "effective_date": sm_eff_date,
+                "available_at": sm_avail_at,
                 "is_synthetic": True,
             }
             for sym in SYNTHETIC_ALL_SYMBOLS
         ]
+    )
+    security_master_df["available_at"] = pd.to_datetime(
+        security_master_df["available_at"]
+    ).dt.tz_convert(TAIPEI_TZ)
+
+    valuation_rows: list[dict[str, object]] = []
+    for sym_idx, sym in enumerate(SYNTHETIC_COMMON_SYMBOLS):
+        for day in trading_days:
+            valuation_rows.append(
+                {
+                    "date": day,
+                    "symbol": sym,
+                    "pe": round(12.0 + 2.5 * sym_idx, 2),
+                    "pb": round(1.5 + 0.3 * sym_idx, 2),
+                    "dividend_yield": round(0.03 + 0.005 * sym_idx, 4),
+                    "available_at": taipei_dt(day, MARKET_CLOSE_TIME),
+                }
+            )
+    valuations_df = pd.DataFrame(valuation_rows)
+    valuations_df["available_at"] = pd.to_datetime(valuations_df["available_at"]).dt.tz_convert(
+        TAIPEI_TZ
     )
 
     return SyntheticMarketBundle(
@@ -365,6 +424,7 @@ def generate_synthetic_market(
         fundamentals=fundamentals_df,
         security_master=security_master_df,
         corporate_actions=(dividend_action,),
+        valuations=valuations_df,
         currency=Currency.TWD,
         is_synthetic=True,
     )

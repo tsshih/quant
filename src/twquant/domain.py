@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
@@ -14,7 +14,25 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+MARKET_CLOSE_TIME = time(13, 30, 0)
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
+_SNAPSHOT_DF_FIELDS = frozenset({"bars"})
+_VIEW_DF_FIELDS = frozenset(
+    {"prices", "total_return_prices", "fundamentals", "valuations", "security_master"}
+)
+
+
+def _shallow_cow_handle(df: pd.DataFrame) -> pd.DataFrame:
+    """Return an isolated DataFrame handle without unnecessary full-history deep copy.
+
+    On pandas >= 3.0 (or pandas 2.x with Copy-on-Write enabled), ``copy(deep=False)``
+    is O(1) and shares immutable underlying buffers until a write occurs. On legacy
+    pandas 2.x without CoW, falls back to ``copy(deep=True)`` to guarantee isolation.
+    """
+    major = int(pd.__version__.split(".", 1)[0])
+    if major >= 3 or bool(getattr(pd.options.mode, "copy_on_write", False)):
+        return df.copy(deep=False)
+    return df.copy(deep=True)
 
 
 class Currency(StrEnum):
@@ -118,8 +136,42 @@ def _validate_date_column_not_after(
     df: pd.DataFrame,
     cutoff_date: date,
     label: str,
+    *,
+    column: str = "date",
+    allow_null: bool = False,
 ) -> None:
     if df.empty:
+        return
+    if column in df.columns:
+        raw_dates = df[column]
+    elif column == "date" and isinstance(df.index, pd.MultiIndex) and "date" in df.index.names:
+        raw_dates = df.index.get_level_values("date")
+    else:
+        return
+
+    if pd.isna(raw_dates).any():
+        if not allow_null:
+            raise ValueError(f"{label} contains missing {column} values")
+        raw_dates = raw_dates.dropna()
+        if len(raw_dates) == 0:
+            return
+
+    parsed_dates = pd.to_datetime(raw_dates).dt.date
+    max_date = parsed_dates.max()
+    if max_date > cutoff_date:
+        raise ValueError(
+            f"{label} contains future {column} {max_date} after as_of date {cutoff_date} "
+            "(look-ahead violation)"
+        )
+
+
+def _validate_intraday_bar_availability(
+    df: pd.DataFrame,
+    cutoff: datetime,
+    label: str,
+) -> None:
+    """Reject same-day daily bars lacking 'available_at' when queried before market close."""
+    if df.empty or "available_at" in df.columns:
         return
     if "date" in df.columns:
         raw_dates = df["date"]
@@ -127,16 +179,13 @@ def _validate_date_column_not_after(
         raw_dates = df.index.get_level_values("date")
     else:
         return
-
-    if pd.isna(raw_dates).any():
-        raise ValueError(f"{label} contains missing date values")
-
-    parsed_dates = pd.to_datetime(raw_dates).dt.date
-    max_date = parsed_dates.max()
-    if max_date > cutoff_date:
+    if cutoff.time() >= MARKET_CLOSE_TIME:
+        return
+    parsed_dates = pd.to_datetime(raw_dates.dropna()).dt.date
+    if (parsed_dates == cutoff.date()).any():
         raise ValueError(
-            f"{label} contains future date {max_date} after as_of date {cutoff_date} "
-            "(look-ahead violation)"
+            f"{label} contains same-day observation on {cutoff.date()} without 'available_at' "
+            f"before market close ({cutoff.isoformat()}); potential intraday look-ahead violation"
         )
 
 
@@ -145,20 +194,21 @@ def _validate_available_at_column(
     cutoff: datetime,
     label: str,
     *,
+    column: str = "available_at",
     required: bool,
 ) -> None:
     if df.empty:
         return
-    if "available_at" not in df.columns:
+    if column not in df.columns:
         if required:
-            raise ValueError(f"{label} must contain an 'available_at' column for PIT enforcement")
+            raise ValueError(f"{label} must contain an '{column}' column for PIT enforcement")
         return
 
-    series = df["available_at"]
+    series = df[column]
     if series.isna().any():
         raise ValueError(
-            f"{label}.available_at contains null/NaT values "
-            "(unknown publication timestamps must not be silently filled)"
+            f"{label}.{column} contains null/NaT values "
+            "(unknown availability timestamps must not be silently filled)"
         )
 
     if isinstance(series.dtype, pd.DatetimeTZDtype):
@@ -166,21 +216,100 @@ def _validate_available_at_column(
         max_ts = normalized.max().to_pydatetime()
         if max_ts > cutoff:
             raise ValueError(
-                f"{label}.available_at contains future timestamp {max_ts.isoformat()} "
+                f"{label}.{column} contains future timestamp {max_ts.isoformat()} "
                 f"after as_of {cutoff.isoformat()} (look-ahead violation)"
             )
         return
 
-    if pd.api.types.is_datetime64_ns_dtype(series.dtype):
-        raise ValueError(f"{label}.available_at must be timezone-aware, got naive datetime64")
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        raise ValueError(f"{label}.{column} must be timezone-aware, got naive datetime64")
 
     for raw_ts in series:
         ts_dt = raw_ts.to_pydatetime() if isinstance(raw_ts, pd.Timestamp) else raw_ts
-        normalized_dt = ensure_taipei_datetime(ts_dt, f"{label}.available_at")
+        normalized_dt = ensure_taipei_datetime(ts_dt, f"{label}.{column}")
         if normalized_dt > cutoff:
             raise ValueError(
-                f"{label}.available_at contains future timestamp {normalized_dt.isoformat()} "
+                f"{label}.{column} contains future timestamp {normalized_dt.isoformat()} "
                 f"after as_of {cutoff.isoformat()} (look-ahead violation)"
+            )
+
+
+DEFAULT_RESEARCH_MARKETS: tuple[str, ...] = ("TWSE", "TPEX")
+
+
+def _validate_research_scope_prices(
+    df: pd.DataFrame,
+    allowed_markets: tuple[str, ...],
+    label: str,
+) -> None:
+    """Prevent out-of-scope or quarantined observations from entering MarketDataView."""
+    if df.empty:
+        return
+    if "research_eligible" in df.columns:
+        ineligible = ~df["research_eligible"].astype(bool)
+        if ineligible.any():
+            raise ValueError(
+                f"{label} contains {int(ineligible.sum())} non-research-eligible / quarantined "
+                "observation(s); out-of-scope data must not enter MarketDataView"
+            )
+    if "market" in df.columns and allowed_markets:
+        allowed_set = {m.upper() for m in allowed_markets}
+        non_null_mkt = df["market"].dropna().astype(str).str.upper()
+        bad_mkt = non_null_mkt[~non_null_mkt.isin(allowed_set)]
+        if not bad_mkt.empty:
+            bad_vals = sorted(set(bad_mkt.tolist()))
+            raise ValueError(
+                f"{label} contains out-of-scope market(s) {bad_vals} outside allowed "
+                f"research_markets={list(allowed_markets)}"
+            )
+
+
+def _validate_delisting_dates_not_leaked(
+    df: pd.DataFrame,
+    cutoff: datetime,
+    label: str,
+) -> None:
+    """Reject future delisting_date unless backed by an explicit announcement timestamp <= as_of."""
+    if df.empty or "delisting_date" not in df.columns:
+        return
+    delist_series = df["delisting_date"]
+    non_null_mask = ~delist_series.isna()
+    if not non_null_mask.any():
+        return
+
+    announce_col = next(
+        (c for c in ("delisting_available_at", "delisting_announced_at") if c in df.columns),
+        None,
+    )
+    cutoff_date = cutoff.date()
+    for idx in df.index[non_null_mask]:
+        raw_delist = df.at[idx, "delisting_date"]
+        delist_date = (
+            raw_delist.date() if isinstance(raw_delist, datetime | pd.Timestamp) else raw_delist
+        )
+        if not isinstance(delist_date, date):
+            delist_date = pd.Timestamp(str(delist_date)).date()
+        if delist_date <= cutoff_date:
+            continue
+
+        if announce_col is None:
+            raise ValueError(
+                f"{label} exposes future delisting_date {delist_date} at as_of "
+                f"{cutoff.isoformat()} without prior announcement timestamp (look-ahead violation)"
+            )
+        raw_ann = df.at[idx, announce_col]
+        if raw_ann is None or pd.isna(raw_ann):
+            raise ValueError(
+                f"{label} exposes future delisting_date {delist_date} with null {announce_col} "
+                "(look-ahead violation)"
+            )
+        ann_dt = raw_ann.to_pydatetime() if isinstance(raw_ann, pd.Timestamp) else raw_ann
+        norm_ann = ensure_taipei_datetime(ann_dt, f"{label}.{announce_col}")
+        if norm_ann > cutoff:
+            raise ValueError(
+                f"{label} exposes future delisting_date {delist_date} whose {announce_col} "
+                f"({norm_ann.isoformat()}) is after as_of {cutoff.isoformat()} "
+                "(look-ahead violation)"
             )
 
 
@@ -227,7 +356,14 @@ class CorporateAction:
 
 @dataclass(frozen=True)
 class MarketSnapshot:
-    """Cross-sectional market state at a single Asia/Taipei observation time."""
+    """Cross-sectional market state at a single Asia/Taipei observation time.
+
+    Ownership & mutability:
+    - ``bars`` is stored as an O(1) Copy-on-Write shallow handle on construction and
+      returned via an O(1) Copy-on-Write shallow handle on attribute access, so neither
+      caller mutations nor downstream consumer mutations can silently invalidate the
+      validated snapshot without incurring unnecessary full-history deep copies.
+    """
 
     trading_date: date
     as_of: datetime
@@ -250,10 +386,25 @@ class MarketSnapshot:
                 f"MarketSnapshot.available_at ({available_at.isoformat()}) must be <= "
                 f"as_of ({as_of.isoformat()})"
             )
-        if not isinstance(self.bars, pd.DataFrame):
+        bars_raw = object.__getattribute__(self, "bars")
+        if not isinstance(bars_raw, pd.DataFrame):
             raise TypeError("MarketSnapshot.bars must be a pandas.DataFrame")
-        if not self.bars.empty and not self.bars.index.is_unique:
+        if not bars_raw.empty and not bars_raw.index.is_unique:
             raise ValueError("MarketSnapshot.bars index (symbol) must be unique")
+
+        effective_date_cap = min(self.trading_date, as_of.date())
+        _validate_date_column_not_after(bars_raw, effective_date_cap, "MarketSnapshot.bars")
+        _validate_available_at_column(bars_raw, as_of, "MarketSnapshot.bars", required=False)
+        _validate_intraday_bar_availability(bars_raw, as_of, "MarketSnapshot.bars")
+        _validate_date_column_not_after(
+            bars_raw,
+            effective_date_cap,
+            "MarketSnapshot.bars",
+            column="listing_date",
+            allow_null=True,
+        )
+        _validate_delisting_dates_not_leaked(bars_raw, as_of, "MarketSnapshot.bars")
+        object.__setattr__(self, "bars", _shallow_cow_handle(bars_raw))
 
         actions = tuple(self.corporate_actions)
         for action in actions:
@@ -264,20 +415,37 @@ class MarketSnapshot:
                 )
         object.__setattr__(self, "corporate_actions", actions)
 
+    def __getattribute__(self, name: str) -> Any:
+        val = object.__getattribute__(self, name)
+        if name in _SNAPSHOT_DF_FIELDS and isinstance(val, pd.DataFrame):
+            return _shallow_cow_handle(val)
+        return val
+
 
 @dataclass(frozen=True)
 class MarketDataView:
-    """Point-in-time market & fundamental view strictly capped at ``as_of``."""
+    """Point-in-time market, valuation, and fundamental view strictly capped at ``as_of``.
+
+    Ownership & mutability:
+    - All DataFrame fields are captured and exposed through O(1) Copy-on-Write shallow
+      handles (no full-history deep copy on pandas >= 3.0), preventing external or
+      downstream in-place mutations from invalidating previously validated PIT state.
+    - Empty dataset semantics: ``prices`` is always a DataFrame (possibly empty when no
+      bars exist at or before ``as_of``); optional datasets are ``None`` when absent
+      from storage or an empty DataFrame when present with zero rows matching ``as_of``.
+    """
 
     as_of: datetime
     available_at: datetime
     prices: pd.DataFrame
     total_return_prices: pd.DataFrame | None = None
     fundamentals: pd.DataFrame | None = None
+    valuations: pd.DataFrame | None = None
     security_master: pd.DataFrame | None = None
     corporate_actions: tuple[CorporateAction, ...] = ()
     currency: Currency = Currency.TWD
     is_synthetic: bool = False
+    research_markets: tuple[str, ...] = DEFAULT_RESEARCH_MARKETS
 
     def __post_init__(self) -> None:
         as_of = ensure_taipei_datetime(self.as_of, "as_of")
@@ -290,39 +458,80 @@ class MarketDataView:
                 f"MarketDataView.available_at ({available_at.isoformat()}) must be <= "
                 f"as_of ({as_of.isoformat()})"
             )
-        if not isinstance(self.prices, pd.DataFrame):
+
+        prices_raw = object.__getattribute__(self, "prices")
+        if not isinstance(prices_raw, pd.DataFrame):
             raise TypeError("MarketDataView.prices must be a pandas.DataFrame")
+        _validate_date_column_not_after(prices_raw, as_of.date(), "MarketDataView.prices")
+        _validate_available_at_column(prices_raw, as_of, "MarketDataView.prices", required=False)
+        _validate_intraday_bar_availability(prices_raw, as_of, "MarketDataView.prices")
+        allowed_mkts = tuple(str(m).upper() for m in self.research_markets)
+        object.__setattr__(self, "research_markets", allowed_mkts)
+        _validate_research_scope_prices(prices_raw, allowed_mkts, "MarketDataView.prices")
+        object.__setattr__(self, "prices", _shallow_cow_handle(prices_raw))
 
-        _validate_date_column_not_after(self.prices, as_of.date(), "MarketDataView.prices")
-        _validate_available_at_column(self.prices, as_of, "MarketDataView.prices", required=False)
-
-        if self.total_return_prices is not None:
-            if not isinstance(self.total_return_prices, pd.DataFrame):
+        tr_raw = object.__getattribute__(self, "total_return_prices")
+        if tr_raw is not None:
+            if not isinstance(tr_raw, pd.DataFrame):
                 raise TypeError("MarketDataView.total_return_prices must be a pandas.DataFrame")
             _validate_date_column_not_after(
-                self.total_return_prices,
-                as_of.date(),
-                "MarketDataView.total_return_prices",
+                tr_raw, as_of.date(), "MarketDataView.total_return_prices"
             )
             _validate_available_at_column(
-                self.total_return_prices,
-                as_of,
-                "MarketDataView.total_return_prices",
-                required=False,
+                tr_raw, as_of, "MarketDataView.total_return_prices", required=False
             )
+            _validate_intraday_bar_availability(tr_raw, as_of, "MarketDataView.total_return_prices")
+            object.__setattr__(self, "total_return_prices", _shallow_cow_handle(tr_raw))
 
-        if self.fundamentals is not None:
-            if not isinstance(self.fundamentals, pd.DataFrame):
+        fund_raw = object.__getattribute__(self, "fundamentals")
+        if fund_raw is not None:
+            if not isinstance(fund_raw, pd.DataFrame):
                 raise TypeError("MarketDataView.fundamentals must be a pandas.DataFrame")
             _validate_available_at_column(
-                self.fundamentals,
-                as_of,
-                "MarketDataView.fundamentals",
-                required=True,
+                fund_raw, as_of, "MarketDataView.fundamentals", required=True
             )
+            _validate_date_column_not_after(
+                fund_raw,
+                as_of.date(),
+                "MarketDataView.fundamentals",
+                column="period_end",
+                allow_null=False,
+            )
+            object.__setattr__(self, "fundamentals", _shallow_cow_handle(fund_raw))
 
-        if self.security_master is not None and not isinstance(self.security_master, pd.DataFrame):
-            raise TypeError("MarketDataView.security_master must be a pandas.DataFrame")
+        val_raw = object.__getattribute__(self, "valuations")
+        if val_raw is not None:
+            if not isinstance(val_raw, pd.DataFrame):
+                raise TypeError("MarketDataView.valuations must be a pandas.DataFrame")
+            _validate_date_column_not_after(val_raw, as_of.date(), "MarketDataView.valuations")
+            _validate_available_at_column(
+                val_raw, as_of, "MarketDataView.valuations", required=True
+            )
+            object.__setattr__(self, "valuations", _shallow_cow_handle(val_raw))
+
+        sm_raw = object.__getattribute__(self, "security_master")
+        if sm_raw is not None:
+            if not isinstance(sm_raw, pd.DataFrame):
+                raise TypeError("MarketDataView.security_master must be a pandas.DataFrame")
+            _validate_available_at_column(
+                sm_raw, as_of, "MarketDataView.security_master", required=True
+            )
+            _validate_date_column_not_after(
+                sm_raw,
+                as_of.date(),
+                "MarketDataView.security_master",
+                column="effective_date",
+                allow_null=False,
+            )
+            _validate_date_column_not_after(
+                sm_raw,
+                as_of.date(),
+                "MarketDataView.security_master",
+                column="listing_date",
+                allow_null=True,
+            )
+            _validate_delisting_dates_not_leaked(sm_raw, as_of, "MarketDataView.security_master")
+            object.__setattr__(self, "security_master", _shallow_cow_handle(sm_raw))
 
         actions = tuple(self.corporate_actions)
         for action in actions:
@@ -332,6 +541,12 @@ class MarketDataView:
                     f"({action.available_at.isoformat()}) > view as_of ({as_of.isoformat()})"
                 )
         object.__setattr__(self, "corporate_actions", actions)
+
+    def __getattribute__(self, name: str) -> Any:
+        val = object.__getattribute__(self, name)
+        if name in _VIEW_DF_FIELDS and isinstance(val, pd.DataFrame):
+            return _shallow_cow_handle(val)
+        return val
 
     def symbols(self) -> pd.Index:
         """Return sorted unique symbols present in the raw price table."""

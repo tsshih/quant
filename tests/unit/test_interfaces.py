@@ -102,8 +102,8 @@ class _DummyLoader:
 
 
 class _DummyUniverse:
-    def apply(self, snapshot: MarketSnapshot) -> pd.Index:
-        return snapshot.bars.index
+    def apply(self, view: MarketDataView) -> pd.Index:
+        return view.symbols()
 
 
 class _DummyFactor:

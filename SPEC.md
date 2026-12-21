@@ -45,7 +45,7 @@ uv run ruff format --check .
 | 模組 | 合約 |
 |---|---|
 | data | Provider.fetch → 原始資料，Storage 管理版本，Loader.view(as_of) → 僅含當時已知資料的 MarketDataView |
-| universe | apply(snapshot) → pd.Index 股票代號 |
+| universe | apply(view) → pd.Index 股票代號（僅依賴 PIT MarketDataView，不可直連 Provider/Storage/DuckDB） |
 | factors | Factor(name, lookback, higher_is_better).compute(view) → 以 symbol 索引的 pd.Series。Engine 在合格股票內標準化和加權 |
 | strategies | select(scores, holdings) → 有序目標名單，不讀帳務或執行下單 |
 | portfolio | construct(selected, snapshot) → 目標權重。risk 套用限制。accounting 依成交及公司行動更新帳戶 |
@@ -108,10 +108,10 @@ analysis:
 
 評估 FinMind、TWSE、TPEx 歷史範圍、API 限制與授權。保存 raw、processed、cache，Parquet 落地，DuckDB 查詢。資料目標自 2015 年起，另抓足交易日及財報回溯期。
 
-- Asia/Taipei，symbol 字串，價格與金額 TWD，volume 股數。日行情長表主鍵 date、symbol，欄位 open、high、low、close、volume、turnover。原始價和含權息報酬資料分開。
-- 保存歷史上市櫃、下市、產業異動、證券類型、停牌、漲跌停價、日曆、配息、分割、減資、估值、月營收、季度財報及 0050 含息資料。
-- 基本面保存 symbol、field、period_end、published_at、available_at、value、revision。只有公告日期時下一交易日才可用。未知公告日不得以期末日代替。按 available_at <= as_of 取當時版本，禁止未來回填。
-- 使用當時上市名單含後來下市者。檢查重複、缺值、單位、OHLC 合理性、來源版本及下載時間。歷史缺口需反映於報告。
+- Asia/Taipei，symbol 字串（保留前導零如 `0050`），價格與金額 TWD，volume 股數。日行情長表主鍵 date、symbol，欄位 open、high、low、close、volume、turnover、`available_at`。原始價和含權息報酬資料分開。
+- 保存歷史上市櫃、下市、產業異動、證券類型、停牌、漲跌停價、日曆、配息、分割、減資、估值、月營收、季度財報及 0050 含息資料。`MarketDataView` 須暴露受 PIT 驗證之 `valuations`，供 PE/PB 因子無 I/O 讀取。
+- 時間契約明確區分 `effective_at`（或 `effective_date`）、`published_at`、`available_at` 與 `as_of`。禁止將無時區（naive）本地時間靜默視為 UTC。基本面保存 symbol、field、period_end、published_at、available_at、value、revision。只有公告日期時下一交易日才可用。未知公告日不得以期末日代替。按 available_at <= as_of 取當時版本，禁止未來回填。
+- 使用當時上市名單含後來下市者；未達公告時間之未來 `delisting_date` 必須遮蔽，不可提前暴露於歷史查詢；`delisting_date` 定義為下市生效日（當日及之後排除於活躍名單）。`lookback_days=N` 定義為截至 `as_of` 最新可用之 N 個市場交易日（盤中、週末、假日回退至前一交易日，單股停牌不延長市場交易日窗口）。檢查重複、缺值、單位、OHLC 合理性、來源版本及下載時間。歷史缺口需反映於報告。
 
 ## 7. P2～P3 研究規則
 
