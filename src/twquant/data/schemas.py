@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, tzinfo
 from enum import StrEnum
@@ -210,8 +210,34 @@ DATASET_SCHEMAS: dict[DatasetName, DatasetSchema] = {
         required_columns=("date", "symbol", "tr_close", "available_at"),
         date_columns=("date",),
         timestamp_columns=("available_at",),
-        string_columns=("symbol", "currency"),
-        float_columns=("tr_open", "tr_close", "return_factor"),
+        string_columns=(
+            "symbol",
+            "currency",
+            "market",
+            "adjustment_status",
+            "applied_event_ids",
+        ),
+        float_columns=(
+            "raw_open",
+            "raw_high",
+            "raw_low",
+            "raw_close",
+            "share_adj_factor",
+            "cum_share_factor",
+            "cash_distribution",
+            "adj_open",
+            "adj_high",
+            "adj_low",
+            "adj_close",
+            "daily_total_return",
+            "total_return_index",
+            "tr_open",
+            "tr_open_entry",
+            "tr_open_exit",
+            "tr_close",
+            "return_factor",
+        ),
+        bool_columns=("research_eligible", "is_adjustment_valid"),
     ),
     DatasetName.SECURITY_MASTER: DatasetSchema(
         name=DatasetName.SECURITY_MASTER,
@@ -228,7 +254,15 @@ DATASET_SCHEMAS: dict[DatasetName, DatasetSchema] = {
         ),
         date_columns=("listing_date", "delisting_date", "effective_date"),
         timestamp_columns=("available_at", "delisting_announced_at", "delisting_available_at"),
-        string_columns=("symbol", "name", "market", "security_type", "industry"),
+        string_columns=(
+            "symbol",
+            "name",
+            "market",
+            "security_type",
+            "industry",
+            "par_value_provenance",
+        ),
+        float_columns=("par_value_twd",),
         bool_columns=("is_synthetic",),
     ),
     DatasetName.CORPORATE_ACTIONS: DatasetSchema(
@@ -244,10 +278,26 @@ DATASET_SCHEMAS: dict[DatasetName, DatasetSchema] = {
             "currency",
             "available_at",
         ),
-        date_columns=("ex_date", "payment_date"),
-        timestamp_columns=("available_at",),
-        string_columns=("symbol", "action_type", "currency"),
-        float_columns=("cash_per_share", "share_ratio"),
+        date_columns=("ex_date", "effective_date", "payment_date"),
+        timestamp_columns=("announcement_at", "available_at"),
+        string_columns=(
+            "event_id",
+            "symbol",
+            "event_type",
+            "action_type",
+            "currency",
+            "source",
+            "source_event_id",
+            "validation_status",
+            "notes",
+        ),
+        int_columns=("revision",),
+        float_columns=(
+            "cash_per_old_share",
+            "shares_after_per_old_share",
+            "cash_per_share",
+            "share_ratio",
+        ),
     ),
     DatasetName.FUNDAMENTALS: DatasetSchema(
         name=DatasetName.FUNDAMENTALS,
@@ -273,8 +323,20 @@ DATASET_SCHEMAS: dict[DatasetName, DatasetSchema] = {
         required_columns=("date", "symbol", "pe", "pb", "dividend_yield", "available_at"),
         date_columns=("date",),
         timestamp_columns=("available_at",),
-        string_columns=("symbol",),
+        string_columns=(
+            "symbol",
+            "raw_pe",
+            "raw_pb",
+            "raw_dividend_yield",
+            "pe_status",
+            "pb_status",
+            "dividend_yield_status",
+            "market",
+            "exclusion_reason",
+            "source",
+        ),
         float_columns=("pe", "pb", "dividend_yield"),
+        bool_columns=("research_eligible",),
     ),
     DatasetName.TRADING_CALENDAR: DatasetSchema(
         name=DatasetName.TRADING_CALENDAR,
@@ -302,6 +364,38 @@ def get_dataset_schema(dataset: str | DatasetName) -> DatasetSchema | None:
     except ValueError:
         return None
     return DATASET_SCHEMAS[key]
+
+
+def resolve_primary_keys(
+    dataset: str | DatasetName,
+    columns: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve physical storage & validation primary keys consistently across modules.
+
+    Fixes AUDIT-1.2B-006: aligns ``storage.write``, ``storage.upsert_incremental``, and
+    ``DataValidator`` on a single physical key contract:
+    - For ``corporate_actions`` with versioned columns (``event_id`` and ``revision``),
+      physical uniqueness is ``('event_id', 'revision', 'source')`` (or
+      ``('event_id', 'revision')`` if ``source`` is absent), allowing multiple providers
+      and historical PIT revisions to coexist in storage while economic deduplication is
+      enforced deterministically via ``deduplicate_corporate_actions(df, as_of=as_of)``.
+    - Legacy ``corporate_actions`` DataFrames lacking ``event_id``/``revision`` fall back
+      to ``('symbol', 'ex_date', 'action_type')``.
+    """
+    schema = get_dataset_schema(dataset)
+    if schema is None:
+        return ()
+    if schema.name == DatasetName.CORPORATE_ACTIONS:
+        if columns is None:
+            return ("event_id", "revision", "source")
+        col_set = set(columns)
+        if "event_id" in col_set and "revision" in col_set:
+            return (
+                ("event_id", "revision", "source")
+                if "source" in col_set
+                else ("event_id", "revision")
+            )
+    return schema.primary_keys
 
 
 def resolve_fundamental_available_at(

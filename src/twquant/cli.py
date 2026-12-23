@@ -122,6 +122,27 @@ def download_cmd(
             help="Also download official TWSE/TPEx security master metadata.",
         ),
     ] = True,
+    include_actions: Annotated[
+        bool,
+        typer.Option(
+            "--include-actions/--no-include-actions",
+            help="Also download corporate actions (dividends, splits, capital reductions).",
+        ),
+    ] = False,
+    include_valuations: Annotated[
+        bool,
+        typer.Option(
+            "--include-valuations/--no-include-valuations",
+            help="Also download daily PE, PB, and dividend yield valuations.",
+        ),
+    ] = False,
+    build_total_return: Annotated[
+        bool,
+        typer.Option(
+            "--build-total-return/--no-build-total-return",
+            help="Build forward split-adjusted prices and Total Return Index after sync.",
+        ),
+    ] = False,
     batch_size: Annotated[
         int | None,
         typer.Option("--batch-size", help="Optional per-batch symbol checkpoint size."),
@@ -205,6 +226,42 @@ def download_cmd(
         f"stored={price_res.processed_rows} written={price_res.processed_written} "
         f"version={price_res.processed_version}"
     )
+
+    if include_actions:
+        ca_res = price_pipe.sync_dataset(
+            DatasetName.CORPORATE_ACTIONS,
+            start_date=start_date,
+            end_date=end_date,
+            symbols=sym_list,
+            source_version=f"{price_provider.name}_ca_v1",
+        )
+        typer.echo(
+            f"[corporate_actions] source={ca_res.source} fetched={ca_res.rows_fetched} "
+            f"stored={ca_res.processed_rows} written={ca_res.processed_written} "
+            f"version={ca_res.processed_version}"
+        )
+
+    if include_valuations:
+        val_res = price_pipe.sync_dataset(
+            DatasetName.VALUATIONS,
+            start_date=start_date,
+            end_date=end_date,
+            symbols=sym_list,
+            source_version=f"{price_provider.name}_val_v1",
+            batch_size=batch_size,
+        )
+        typer.echo(
+            f"[valuations] source={val_res.source} fetched={val_res.rows_fetched} "
+            f"stored={val_res.processed_rows} written={val_res.processed_written} "
+            f"version={val_res.processed_version}"
+        )
+
+    if build_total_return:
+        tr_res = price_pipe.build_total_return_prices(incremental=False, require_coverage=True)
+        typer.echo(
+            f"[total_return_prices] source={tr_res.source} rows={tr_res.processed_rows} "
+            f"written={tr_res.processed_written} version={tr_res.processed_version}"
+        )
 
 
 @app.command("update")
@@ -343,6 +400,12 @@ def inventory_cmd(
         f"\nOverall status={report.status.value} research_ready={report.research_ready} "
         f"errors={report.error_count} warnings={report.warning_count}"
     )
+    typer.echo(
+        f"Readiness: raw_price={report.raw_price_ready} "
+        f"adjusted_price={report.adjusted_price_ready} "
+        f"total_return={report.total_return_ready} "
+        f"valuation={report.valuation_ready}"
+    )
 
 
 @app.command("validate-data")
@@ -374,6 +437,12 @@ def validate_data_cmd(
         f"Validation passed={report.passed} status={report.status.value} "
         f"research_ready={report.research_ready} errors={report.error_count} "
         f"warnings={report.warning_count} datasets={len(report.coverage)}"
+    )
+    typer.echo(
+        f"Readiness: raw_price={report.raw_price_ready} "
+        f"adjusted_price={report.adjusted_price_ready} "
+        f"total_return={report.total_return_ready} "
+        f"valuation={report.valuation_ready}"
     )
     for cov in report.coverage:
         typer.echo(
@@ -454,3 +523,198 @@ def inspect_cmd(
         )
         cols = [c for c in preferred_cols if c in sym_prices.columns]
         typer.echo(sym_prices[cols].to_string(index=False))
+
+
+def _resolve_default_as_of(as_of: str | None, end: str | None = None) -> datetime:
+    if as_of is not None:
+        return ensure_taipei_datetime(datetime.fromisoformat(as_of), "as_of")
+    if end is not None:
+        d = date.fromisoformat(end)
+        return datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=TAIPEI_TZ)
+    return datetime.now(tz=TAIPEI_TZ)
+
+
+@app.command("build-total-return")
+def build_total_return_cmd(
+    data_path: Annotated[Path, typer.Option("--data-path", help="Local data root path.")] = Path(
+        "./data"
+    ),
+    base_index: Annotated[
+        float, typer.Option("--base-index", help="Starting value for forward Total Return Index.")
+    ] = 100.0,
+    full_rebuild: Annotated[
+        bool,
+        typer.Option(
+            "--full-rebuild/--incremental",
+            help="Recompute from scratch instead of incremental continuation.",
+        ),
+    ] = False,
+) -> None:
+    """Build or incrementally update forward split-adjusted prices and Total Return Index."""
+    storage = ParquetDuckDBStorage(data_path)
+    calendar = _load_calendar_from_storage(storage)
+    pipe = DataSyncPipeline(FinMindProvider(), storage, calendar)
+    res = pipe.build_total_return_prices(
+        base_index=base_index, incremental=not full_rebuild, require_coverage=True
+    )
+    typer.echo(
+        f"[total_return_prices] source={res.source} rows={res.processed_rows} "
+        f"written={res.processed_written} version={res.processed_version}"
+    )
+
+
+@app.command("inspect-actions")
+def inspect_actions_cmd(
+    symbol: Annotated[str, typer.Option("--symbol", help="Taiwan stock/ETF symbol (e.g. '2330').")],
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="Optional timezone-aware ISO timestamp cutoff."),
+    ] = None,
+    data_path: Annotated[Path, typer.Option("--data-path", help="Local data root path.")] = Path(
+        "./data"
+    ),
+) -> None:
+    """Inspect point-in-time corporate actions via PointInTimeDataLoader and MarketDataView."""
+    cutoff = _resolve_default_as_of(as_of)
+    storage = ParquetDuckDBStorage(data_path)
+    calendar = _load_calendar_from_storage(storage)
+    loader = PointInTimeDataLoader(storage=storage, calendar=calendar, is_synthetic=False)
+    view = loader.view(cutoff)
+
+    sym_str = symbol.strip()
+    actions = [a for a in view.corporate_actions if a.symbol == sym_str]
+    typer.echo(f"symbol={sym_str}")
+    typer.echo(f"as_of={view.as_of.isoformat()}")
+    typer.echo(f"actions_count={len(actions)}")
+    if not actions:
+        return
+    rows = [
+        {
+            "event_id": a.event_id,
+            "ex_date": a.ex_date,
+            "effective_date": a.effective_date,
+            "event_type": a.action_type.value,
+            "cash_per_old_share": a.cash_per_old_share,
+            "shares_after_per_old_share": a.shares_after_per_old_share,
+            "payment_date": a.payment_date,
+            "announcement_at": a.announcement_at.isoformat() if a.announcement_at else None,
+            "available_at": a.available_at.isoformat(),
+            "source": a.source,
+            "revision": a.revision,
+            "validation_status": a.validation_status,
+        }
+        for a in actions
+    ]
+    typer.echo(pd.DataFrame(rows).to_string(index=False))
+
+
+@app.command("inspect-prices")
+def inspect_prices_cmd(
+    symbol: Annotated[str, typer.Option("--symbol", help="Taiwan stock/ETF symbol (e.g. '0050').")],
+    start: Annotated[
+        str | None, typer.Option("--start", help="Optional display start date YYYY-MM-DD.")
+    ] = None,
+    end: Annotated[
+        str | None, typer.Option("--end", help="Optional display end date YYYY-MM-DD.")
+    ] = None,
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="Optional timezone-aware ISO timestamp cutoff."),
+    ] = None,
+    data_path: Annotated[Path, typer.Option("--data-path", help="Local data root path.")] = Path(
+        "./data"
+    ),
+) -> None:
+    """Inspect raw close, split-adjusted price, and forward Total Return Index via PIT loader."""
+    cutoff = _resolve_default_as_of(as_of, end=end)
+    storage = ParquetDuckDBStorage(data_path)
+    calendar = _load_calendar_from_storage(storage)
+    loader = PointInTimeDataLoader(storage=storage, calendar=calendar, is_synthetic=False)
+    view = loader.view(cutoff)
+
+    sym_str = symbol.strip()
+    typer.echo(f"symbol={sym_str}")
+    typer.echo(f"as_of={view.as_of.isoformat()}")
+    if view.total_return_prices is None or view.total_return_prices.empty:
+        typer.echo("total_return_prices: <unavailable; run 'twquant build-total-return'>")
+        return
+
+    df = view.total_return_prices[view.total_return_prices["symbol"] == sym_str].copy()
+    if start is not None:
+        s_d = date.fromisoformat(start)
+        df = df[df["date"] >= s_d]
+    if end is not None:
+        e_d = date.fromisoformat(end)
+        df = df[df["date"] <= e_d]
+    df = df.sort_values("date").reset_index(drop=True)
+    typer.echo(f"rows_for_symbol={len(df)}")
+    if df.empty:
+        return
+    preferred_cols = (
+        "date",
+        "raw_close",
+        "share_adj_factor",
+        "cash_distribution",
+        "adj_close",
+        "daily_total_return",
+        "total_return_index",
+        "adjustment_status",
+    )
+    cols = [c for c in preferred_cols if c in df.columns]
+    typer.echo(df[cols].to_string(index=False))
+
+
+@app.command("inspect-valuations")
+def inspect_valuations_cmd(
+    symbol: Annotated[str, typer.Option("--symbol", help="Taiwan stock/ETF symbol (e.g. '2330').")],
+    start: Annotated[
+        str | None, typer.Option("--start", help="Optional display start date YYYY-MM-DD.")
+    ] = None,
+    end: Annotated[
+        str | None, typer.Option("--end", help="Optional display end date YYYY-MM-DD.")
+    ] = None,
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="Optional timezone-aware ISO timestamp cutoff."),
+    ] = None,
+    data_path: Annotated[Path, typer.Option("--data-path", help="Local data root path.")] = Path(
+        "./data"
+    ),
+) -> None:
+    """Inspect point-in-time daily PE, PB, and dividend yield via PIT loader."""
+    cutoff = _resolve_default_as_of(as_of, end=end)
+    storage = ParquetDuckDBStorage(data_path)
+    calendar = _load_calendar_from_storage(storage)
+    loader = PointInTimeDataLoader(storage=storage, calendar=calendar, is_synthetic=False)
+    view = loader.view(cutoff)
+
+    sym_str = symbol.strip()
+    typer.echo(f"symbol={sym_str}")
+    typer.echo(f"as_of={view.as_of.isoformat()}")
+    if view.valuations is None or view.valuations.empty:
+        typer.echo("valuations: <unavailable>")
+        return
+
+    df = view.valuations[view.valuations["symbol"] == sym_str].copy()
+    if start is not None:
+        s_d = date.fromisoformat(start)
+        df = df[df["date"] >= s_d]
+    if end is not None:
+        e_d = date.fromisoformat(end)
+        df = df[df["date"] <= e_d]
+    df = df.sort_values("date").reset_index(drop=True)
+    typer.echo(f"rows_for_symbol={len(df)}")
+    if df.empty:
+        return
+    preferred_cols = (
+        "date",
+        "pe",
+        "pe_status",
+        "pb",
+        "pb_status",
+        "dividend_yield",
+        "dividend_yield_status",
+        "available_at",
+    )
+    cols = [c for c in preferred_cols if c in df.columns]
+    typer.echo(df[cols].to_string(index=False))

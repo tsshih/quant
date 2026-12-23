@@ -17,17 +17,20 @@ import duckdb
 import pandas as pd
 import pyarrow.parquet as pq
 
+from twquant.data.coverage import CoverageRecord
 from twquant.data.schemas import (
     DatasetSchema,
     StorageTier,
     get_dataset_schema,
     normalize_dataframe_types,
+    resolve_primary_keys,
     sanitize_metadata_params,
 )
 from twquant.domain import TAIPEI_TZ
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _MANIFEST_FILENAME = "_manifest.json"
+_COVERAGE_FILENAME = "_coverage.json"
 _WATERMARKS_FILENAME = "_watermarks.json"
 
 
@@ -378,6 +381,7 @@ class ParquetDuckDBStorage:
         version: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         tier: StorageTier | str | None = None,
+        force_new_version: bool = False,
     ) -> str:
         """Write a dataset snapshot to Parquet (idempotent if identical to latest version)."""
         if not isinstance(data, pd.DataFrame):
@@ -389,12 +393,17 @@ class ParquetDuckDBStorage:
             if resolved_tier == StorageTier.RAW
             else normalize_dataframe_types(data, schema)
         )
-        pkeys = schema.primary_keys if schema is not None else ()
+        pkeys = resolve_primary_keys(dataset, normalized.columns)
         sorted_df = _sort_deterministic(normalized, pkeys)
         content_hash = compute_dataframe_sha256(sorted_df, pkeys)
 
         records = self._load_manifest(dataset, resolved_tier)
-        if version is None and records and records[-1].content_sha256 == content_hash:
+        if (
+            not force_new_version
+            and version is None
+            and records
+            and records[-1].content_sha256 == content_hash
+        ):
             return records[-1].version
 
         version_id = (
@@ -450,7 +459,7 @@ class ParquetDuckDBStorage:
         pkeys = (
             tuple(primary_keys)
             if primary_keys is not None
-            else (schema.primary_keys if schema is not None else ())
+            else resolve_primary_keys(dataset, incoming.columns)
         )
 
         normalized_in = (
@@ -578,3 +587,53 @@ class ParquetDuckDBStorage:
             if params is not None:
                 return conn.execute(sql, list(params)).df()
             return conn.execute(sql).df()
+
+    def _coverage_path(self, dataset: str, tier: StorageTier) -> Path:
+        return self._dataset_dir(dataset, tier) / _COVERAGE_FILENAME
+
+    def read_coverage(
+        self,
+        dataset: str,
+        *,
+        tier: StorageTier | str | None = None,
+    ) -> list[CoverageRecord] | None:
+        """Read stored coverage records, returning ``None`` if never recorded (legacy)."""
+        resolved_tier = StorageTier(tier) if tier is not None else self._default_tier
+        path = self._coverage_path(dataset, resolved_tier)
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        entries = raw.get("records", []) if isinstance(raw, Mapping) else raw
+        return [CoverageRecord.from_dict(item) for item in entries]
+
+    def append_coverage(
+        self,
+        dataset: str,
+        records: Sequence[CoverageRecord],
+        *,
+        tier: StorageTier | str | None = None,
+    ) -> None:
+        """Atomically persist coverage records to ``_coverage.json``."""
+        if not records:
+            return
+        resolved_tier = StorageTier(tier) if tier is not None else self._default_tier
+        existing = self.read_coverage(dataset, tier=resolved_tier) or []
+        merged = list(existing)
+        existing_dicts = {json.dumps(r.to_dict(), sort_keys=True) for r in existing}
+        for rec in records:
+            key = json.dumps(rec.to_dict(), sort_keys=True)
+            if key not in existing_dicts:
+                merged.append(rec)
+                existing_dicts.add(key)
+
+        ds_dir = self._dataset_dir(dataset, resolved_tier)
+        ds_dir.mkdir(parents=True, exist_ok=True)
+        path = self._coverage_path(dataset, resolved_tier)
+        tmp_path = ds_dir / f".{_COVERAGE_FILENAME}.tmp"
+        payload = {
+            "dataset": dataset,
+            "tier": resolved_tier.value,
+            "records": [r.to_dict() for r in merged],
+        }
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, path)

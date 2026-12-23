@@ -131,6 +131,11 @@ flowchart TD
 - **驗證狀態聚合（`ValidationStatus`）**：`DataValidator` 分別回報 `raw_row_count`、`row_count`、`eligible_row_count`、`excluded_row_count`、`quarantined_row_count`、`error_count`、`warning_count`、`status`（`PASS` / `WARN` / `FAIL` / `NOT_VERIFIED`）與 `research_ready`。已隔離之範圍外歷史異常保留為可見 `WARNING` 而不誤判有效上市資料不可用；研究資格內資料之任何 OHLC 違反仍強制判定 `ERROR` / `FAIL` / `research_ready=False`。
 - **上市年齡下界與停牌語意**：若官方下市表缺少原始 `listing_date`，保留為 `None` 並由 `assess_listing_age_eligibility()` 依已觀測合格交易日數下界區分 `KNOWN_ELIGIBLE`、`KNOWN_INELIGIBLE` 與 `UNKNOWN`（絕不以首筆行情日冒充 IPO 日）。缺漏交易日與零成交量 `NaN` OHLC 僅在具已確認官方 `trading_halts` 紀錄時方歸類為 `SUSPENDED` / `confirmed_suspension_no_bar`，禁止僅憑缺資料推論停牌或合成 OHLC。
 - **標準成交量與成交金額口徑**：`volume`（`int`）與 `turnover`（`float`，TWD）採全市場每日成交股數（`成交股數`）與成交金額（`成交金額(元)`），對齊 TWSE `STOCK_DAY` 與 TPEx `afterTrading/dailyQuotes`（與 FinMind 100% 精確一致）。
+- **公司行動、三軌價格表示與每日估值（Phase 1.2B）**：
+  - 模組分離：`src/twquant/data/corporate_actions.py`（純函式正規化、跨來源去重、PIT 修訂解析與同日事件排序）與 `src/twquant/data/adjustments.py`（純函式前向分割還原價與前向總報酬指數計算）完全獨立於 Provider、Storage 與 CLI。
+  - 三軌價格嚴格分離：(1) 原始價（`daily_prices`，永不修改）；(2) 前向分割還原價（`adj_open/high/low/close`，僅調整股數變動，不納入現金股利）；(3) 前向總報酬指數（`total_return_index` / `tr_close`，預設起點 `100.0`，除息日毛額再投資口徑，與 P4 投資組合應收股利帳務分離）。
+  - 缺條款減資（`TWTAUU` / FinMind `UNSUPPORTED_MISSING_TERMS`）、現金增資認股與合併事件於儲存層原樣保留，並於衍生序列顯式傳播 `adjustment_status="UNSUPPORTED_CORPORATE_ACTION"` 與 `NaN` 報酬，絕不產生人工假報酬。
+  - 每日估值（`valuations`）明確區分 `VALID`、`ZERO`、`NEGATIVE`（保留負 PE）、`MISSING`、`INVALID_DENOMINATOR`（TWSE `'-'` 與 FinMind `PER=0.0` 正規化為 `NaN`）與 `NOT_APPLICABLE`（ETF），並與 `total_return_prices` 同受研究市場範圍隔離與 `available_at <= as_of` 約束。詳見 [docs/data/CORPORATE_ACTIONS.md](docs/data/CORPORATE_ACTIONS.md) 與 [docs/data/PRICE_ADJUSTMENT.md](docs/data/PRICE_ADJUSTMENT.md)。
 - **`lookback_days=N` 市場交易日語意**：定義為截至 `as_of` 最新可用之 **`N` 個市場交易日**（依 `TaiwanTradingCalendar.latest_available_trading_day(as_of)` 與 `latest_trading_days(anchor, N)` 計算）：
   - 交易日收盤後（`>= 13:30+08:00`）：以當日為 `anchor_day`；60 日報酬請求 `lookback_days=61` 可精確取得 61 個有效市場交易日。
   - 交易日開盤前／盤中（`< 13:30+08:00`）、週末、國定假日：自動回退至前一交易日為 `anchor_day`。
@@ -208,3 +213,40 @@ flowchart TD
 | **FinMind** | 日行情、月營收多數可達 2015 年以前；季報與估值深度依個股與方案而異 | 匿名 ~300 次/時；免費註冊 Token **600 次/時**；更高額度需付費方案 | Python Client 為 Apache-2.0；資料源自 TWSE/TPEx（芬麥數據），免費方案限個人研究，商業轉發須授權 | 1) 免費端點缺乏完整已下市櫃股票與下市結算價；2) `TaiwanStockFinancialStatements` 之 `date` 為財報期末日 `period_end` 而非公告日（實作上嚴禁代填 `available_at`）；3) 財報重編多為覆寫而非完整 PIT 版本 |
 | **TWSE 官方** | `STOCK_DAY` 可查個股歷史月行情，OpenAPI 提供近期彙整表 | 無正式公開配額，連續高頻抓取會遭 IP 限流／封鎖（建議間隔 >= 3–5 秒） | 臺灣證券交易所公開資訊／政府開放資料條款，商業再散布須授權 | 1) 僅含上市股票（不含上櫃）；2) 現行端點偏向活躍上市名單，歷史下市股票易缺漏；3) 採民國年與偶發欄位變動；4) 不直接提供含公告時間戳的 PIT 季報重編 |
 | **TPEx 官方** | 上櫃日行情涵蓋 2015+，歷史端點曾改版 | 無正式公開配額，快速抓取會限流（建議間隔 >= 3–5 秒） | 櫃買中心公開資料條款 | 1) 僅含上櫃股票（需與 TWSE 合併）；2) 歷史下市上櫃標的與結算資訊缺口；3) 舊版端點成交量為「張」且成交金額為「千元」，須顯式正規化為「股」與「元」 |
+
+### 6.3 Phase 1.2B.1 資料完整性、PIT 衍生計算與覆蓋度架構
+
+- **可重用覆蓋度管理（`src/twquant/data/coverage.py`、`docs/data/DATA_COVERAGE.md`）**：
+  - 於 `<data.path>/processed/<dataset>/_coverage.json` 原子性追蹤 `(dataset, symbol, start_date, end_date, provider, capabilities, status, retrieved_at, data_version, row_count, is_empty_authoritative)`，明確區分 `COMPLETE`、`PARTIAL`、`NOT_FETCHED`、`FAILED` 與 `UNKNOWN`（既有舊資料集絕不偽造覆蓋度）。
+  - 衍生報酬管線於標記 `VALID` 前必檢核公司行動覆蓋度；未驗證覆蓋度之標的改標記 `UNVERIFIED_CORPORATE_ACTIONS`（`is_adjustment_valid=False`、`NaN`），並於 `ValidationReport` 分別輸出 `raw_price_ready`、`adjusted_price_ready`、`total_return_ready` 與 `valuation_ready`。
+- **權威性 PIT 衍生計算路徑（`PointInTimeDataLoader`）**：
+  - `view(as_of)` 先檢驗預先計算之 `total_return_prices` 是否與當前相依版本（`daily_prices_version`、`corporate_actions_version`、`corporate_actions_coverage_sha256`、`research_markets`）完全相容，且不存在 `available_at IS NULL`、未來修訂或遲到事件影響 `<= max_date`；只要無法嚴格證明相容，即改由 PIT 過濾後之原始價與事件即時計算，並以完整相依版本鍵快取。
+- **共用歷史市場別解析器（`src/twquant/data/market_membership.py`）**：
+  - 抽離單一真實來源之 `resolve_symbol_market_on_date()` / `resolve_historical_market_membership()`，由 `daily_prices`、`valuations` 及未來 Phase 1.2C `fundamentals` 共用，嚴格依觀測日期判定 `[listing_date, delisting_date)` 與多列市場轉換（`EMERGING -> TWSE`、`TPEX -> TWSE`），禁止僅依最新 `security_master` 列回推歷史市場別。
+- **嚴格研究範圍與明確遷移路徑**：
+  - `MarketDataView`、`MarketSnapshot`、`PointInTimeDataLoader.view()` 與 `snapshot()` 一致強制 `strict_research_scope`（檢查非空 `research_eligible` 與 `market` 欄位）；提供 `reclassify_dataset_market_eligibility()` 作為舊資料集明確遷移升級路徑。
+- **統一主鍵與實體／經濟去重分離（`resolve_primary_keys()`）**：
+  - `corporate_actions` 於 `schemas.py`、`storage.write()`、`storage.upsert_incremental()` 與 `validator.py` 統一使用實體主鍵 `("event_id", "revision", "source")`，允許多供應商與多修訂版並存；財務計算端一律經 `deduplicate_corporate_actions(df, as_of)` 剔除 `available_at=NaT` 並依最高修訂與來源權威度擇一，確保單一經濟事件僅計入一次。
+- **保守增量失效（`compute_incremental_adjusted_and_total_return()`）**：
+  - `_find_earliest_dirty_index()` 逐列比對日期序列、OHLC 數值、覆蓋度狀態及已解析事件輸出，並掃描整個 clean prefix 延續中斷狀態（如 `UNSUPPORTED_CORPORATE_ACTION` 跨停牌日），確保增量計算與全量重算完全一致。
+
+### 6.4 Phase 1.2B.2 財務計算正確性與供應商語意
+
+- **開盤對開盤持有期報酬分離（`AUDIT-1.2B-004`）**：
+  - 於 `total_return_prices` 明確分離 `tr_open_entry = TRI_t * (O_t / P_t)`（除息後開盤進場指數、具視窗獨立性，亦為 `tr_open` 預設值）與 `tr_open_exit = TRI_{t-1} * (O_t * S_t + C_t) / P_{t-1}`（含權息開盤出場指數）。
+  - 提供純函式 `compute_open_to_open_holding_return()`，嚴格依 `(entry_date, exit_date]` 事件區間與實際開／收盤價計算精確開盤對開盤含息報酬，並與 `MarketDataView` 嚴格隔離（禁止將未來標籤暴露於 PIT 因子輸入介面）。
+- **跨日連續公司行動時間序列組合（`AUDIT-1.2B-007`）**：
+  - `compose_chronological_events()` 依 `ex_date` 嚴格升序分組：同日事件共享進入當日之持股數基礎（避免同日配息＋拆股重複轉換），跨不同日期（如停牌期間先拆股後配息）則由前期股數轉換放大後期現金股利，停牌期間現金未再投資而不偽造中間再投資價格。
+- **供應商日期、面額與能力語意（`AUDIT-1.2B-009`）**：
+  - `FinMindProvider._parse_dividends()` 嚴格區分 `CashExDividendTradingDate` 與 `StockExDividendTradingDate`（絕不以除息日替代缺漏之除權日），並移除硬編碼 `/10.0` 面額假設，改由官方 TWSE `t187ap03_L` / TPEx `mopsfin_t187ap03_O` 解析 `par_value_twd`（搭配歷史 `面額變更` 歧義防呆）。
+  - `FinMindProvider._fetch_all_corporate_actions()` 於 `symbols=None` 嘗試抓取減資資料，若 API 拒收（免費方案 HTTP 400）則明確自 `last_fetch_capabilities` 移除 `CAPITAL_REDUCTION` 並傳遞至 `_coverage.json` 標為 `PARTIAL`，絕不與成功空回應混淆。
+- **七態估值分類與異常事件安全載入（`AUDIT-1.2B-010`）**：
+  - `ValuationMetricStatus` 支援 7 態（`VALID`、`ZERO`、`NEGATIVE`、`MISSING`、`INVALID_DENOMINATOR`、`NOT_APPLICABLE`、`UNKNOWN`）；跨所有供應商將 `pe == 0.0` / `pb == 0.0` 統一正規化為 `(NaN, INVALID_DENOMINATOR)`，保留 `dividend_yield == 0.0` 為 `ZERO`、負數 PE/PB 為 `NEGATIVE`，並於 `raw_pe`/`raw_pb`/`raw_dividend_yield` 保留原始供應商字元；`CorporateAction` 與 `PointInTimeDataLoader` 安全承載已保存之 `INVALID` 公司行動而不崩潰。
+
+### 6.5 Phase 1.2B.3 最終定向正確性修復（`AUDIT-1.2B-FINAL-001` ~ `008`）
+
+- **歷史面額來源標記與防呆強化（`FINAL-001`）**：`security_master` 新增 `par_value_provenance`（`CURRENT_SNAPSHOT` / `HISTORICAL_VERIFIED` / `UNKNOWN`），單一 `CURRENT_SNAPSHOT` 非 10 元面額（如 `4763`）不得靜默驗證歷史股票股利；顯式 `par_values` 亦必經 `DataSyncPipeline._resolve_stock_dividend_par_values()` 交叉檢核後續 `面額變更` 分割。
+- **開盤對開盤 PIT 一致性（`FINAL-002`）**：`compute_open_to_open_holding_return(as_of=...)` 同步對 `daily_prices` 執行 `date <= as_of.date()` 與 `available_at <= as_of` 截斷，避免未來價格洩漏。
+- **完整區間覆蓋與嚴格就緒閘道（`FINAL-003`、`FINAL-004`）**：新增 `CoverageAssessment.covers_interval(start_exclusive, end_inclusive)` 檢驗 `(prev_valid_date, row_date]` 與 `(entry_date, exit_date]` 內所有日曆日（含休市與停牌日）；CLI、Pipeline、Loader 與 Validator 對從未抓取之 `corporate_actions` 及 0 筆有效列／含 `UNVERIFIED_CORPORATE_ACTIONS` 之衍生表強制阻斷 `total_return_ready`。
+- **預計算失效、增量邊界與確定性去重（`FINAL-005`、`FINAL-006`、`FINAL-007`）**：`_is_materialized_tr_pit_compatible()` 不再因缺乏 `corporate_actions` 而跳過檢查，一律驗證 `daily_prices_version`、`security_master_version`、`corporate_actions_version`、`corporate_actions_coverage_sha256`、`research_markets` 與歷史遲到價格；`_find_earliest_dirty_index()` 同步偵測尾端停牌日新事件與 `base_index` 變更；`deduplicate_corporate_actions()` 以 `(source, source_event_id)` 確保排列不變性並於同級來源實質衝突時記錄 `WARNING`。
+- **原子性全量／局部重建（`FINAL-008`）**：`build_total_return_prices()` 改採 `storage.write(..., force_new_version=True)` 原子取代（不再以 `upsert_incremental()` 保留已剔除或重分類之陳舊列），並支援 `symbols=[...]` 局部重建而不觸碰 `StorageTier.RAW`。

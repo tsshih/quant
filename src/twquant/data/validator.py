@@ -11,12 +11,18 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from twquant.data.coverage import (
+    FULL_CORPORATE_ACTION_CAPABILITIES,
+    CoverageStatus,
+    evaluate_symbol_coverage,
+)
 from twquant.data.providers import evaluate_data_sources
 from twquant.data.schemas import (
     DEFAULT_RESEARCH_MARKETS,
     DatasetName,
     StorageTier,
     get_dataset_schema,
+    resolve_primary_keys,
 )
 from twquant.data.storage import ParquetDuckDBStorage, VersionRecord
 from twquant.domain import TAIPEI_TZ
@@ -97,6 +103,10 @@ class ValidationReport:
     validated_at: datetime
     status: ValidationStatus = ValidationStatus.PASS
     research_ready: bool = True
+    raw_price_ready: bool = False
+    adjusted_price_ready: bool = False
+    total_return_ready: bool = False
+    valuation_ready: bool = False
 
     @property
     def error_count(self) -> int:
@@ -215,25 +225,26 @@ class DataValidator:
                     research_ready=False,
                 )
 
-        # 3. Duplicate primary keys
-        if schema is not None and schema.primary_keys and not df.empty:
-            pkeys = list(schema.primary_keys)
-            dup_mask = df.duplicated(subset=pkeys, keep=False)
-            if dup_mask.any():
-                samples = tuple(
-                    str(tuple(row))
-                    for row in df.loc[dup_mask, pkeys].head(5).itertuples(index=False)
-                )
-                issues.append(
-                    ValidationIssue(
-                        dataset=ds_name,
-                        check="duplicate_primary_keys",
-                        severity=ValidationSeverity.ERROR,
-                        message=f"Duplicate rows detected on primary key {pkeys}",
-                        affected_rows=int(dup_mask.sum()),
-                        sample_keys=samples,
+        # 3. Duplicate primary keys (unified physical key contract via resolve_primary_keys)
+        if schema is not None and not df.empty:
+            pkeys = list(resolve_primary_keys(ds_name, df.columns))
+            if pkeys:
+                dup_mask = df.duplicated(subset=pkeys, keep=False)
+                if dup_mask.any():
+                    samples = tuple(
+                        str(tuple(row))
+                        for row in df.loc[dup_mask, pkeys].head(5).itertuples(index=False)
                     )
-                )
+                    issues.append(
+                        ValidationIssue(
+                            dataset=ds_name,
+                            check="duplicate_primary_keys",
+                            severity=ValidationSeverity.ERROR,
+                            message=f"Duplicate rows detected on primary key {pkeys}",
+                            affected_rows=int(dup_mask.sum()),
+                            sample_keys=samples,
+                        )
+                    )
 
         # 4. Symbol string format (including leading-zero preservation) & timezone checks
         if "symbol" in df.columns and not df.empty:
@@ -311,7 +322,7 @@ class DataValidator:
             self._check_fundamentals_pit(ds_name, df, issues)
         elif ds_name == DatasetName.VALUATIONS.value and not df.empty:
             self._check_available_at_non_null(ds_name, df, issues)
-            self._check_valuations(ds_name, df, issues)
+            self._check_valuations(ds_name, df, issues, security_master=security_master)
         elif ds_name == DatasetName.SECURITY_MASTER.value and not df.empty:
             self._check_security_master(ds_name, df, issues)
         elif ds_name == DatasetName.CORPORATE_ACTIONS.value and not df.empty:
@@ -958,28 +969,57 @@ class DataValidator:
         DataValidator._check_finite_numeric_columns(
             ds_name, df, ("cash_per_share", "share_ratio"), issues
         )
-        neg_cash = df["cash_per_share"].isna() | (df["cash_per_share"] < 0)
-        if neg_cash.any():
-            issues.append(
-                ValidationIssue(
-                    dataset=ds_name,
-                    check="negative_cash_dividend",
-                    severity=ValidationSeverity.ERROR,
-                    message="corporate_actions.cash_per_share must be >= 0",
-                    affected_rows=int(neg_cash.sum()),
-                )
+        unsupported_mask = pd.Series(False, index=df.index)
+        if "validation_status" in df.columns:
+            unsupported_mask = (
+                df["validation_status"]
+                .astype(str)
+                .str.upper()
+                .isin({"UNSUPPORTED_MISSING_TERMS", "UNSUPPORTED_EVENT_TYPE"})
             )
-        bad_ratio = df["share_ratio"].isna() | (df["share_ratio"] <= 0)
-        if bad_ratio.any():
-            issues.append(
-                ValidationIssue(
-                    dataset=ds_name,
-                    check="invalid_share_ratio",
-                    severity=ValidationSeverity.ERROR,
-                    message="corporate_actions.share_ratio must be > 0",
-                    affected_rows=int(bad_ratio.sum()),
+            if unsupported_mask.any():
+                samples = tuple(
+                    f"{r.ex_date}:{r.symbol}:{getattr(r, 'event_type', r.action_type)}"
+                    for r in df[unsupported_mask].head(5).itertuples(index=False)
                 )
-            )
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="unsupported_corporate_action",
+                        severity=ValidationSeverity.WARNING,
+                        message=(
+                            "corporate_actions contains unsupported/incomplete event(s) "
+                            "(preserved in storage; derived returns explicitly flagged)"
+                        ),
+                        affected_rows=int(unsupported_mask.sum()),
+                        sample_keys=samples,
+                    )
+                )
+
+        supported_df = df[~unsupported_mask]
+        if not supported_df.empty:
+            neg_cash = supported_df["cash_per_share"].isna() | (supported_df["cash_per_share"] < 0)
+            if neg_cash.any():
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="negative_cash_dividend",
+                        severity=ValidationSeverity.ERROR,
+                        message="corporate_actions.cash_per_share must be >= 0",
+                        affected_rows=int(neg_cash.sum()),
+                    )
+                )
+            bad_ratio = supported_df["share_ratio"].isna() | (supported_df["share_ratio"] <= 0)
+            if bad_ratio.any():
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="invalid_share_ratio",
+                        severity=ValidationSeverity.ERROR,
+                        message="corporate_actions.share_ratio must be > 0",
+                        affected_rows=int(bad_ratio.sum()),
+                    )
+                )
         both = df.dropna(subset=["ex_date", "payment_date"])
         if not both.empty:
             inverted = both["payment_date"] < both["ex_date"]
@@ -999,10 +1039,108 @@ class DataValidator:
         ds_name: str,
         df: pd.DataFrame,
         issues: list[ValidationIssue],
+        *,
+        security_master: pd.DataFrame | None = None,
     ) -> None:
         DataValidator._check_finite_numeric_columns(
             ds_name, df, ("pe", "pb", "dividend_yield"), issues
         )
+        if "pb" in df.columns:
+            neg_pb = df["pb"].dropna() < 0
+            if neg_pb.any():
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="negative_pb_observation",
+                        severity=ValidationSeverity.WARNING,
+                        message="valuations.pb contains negative book-value multiple(s)",
+                        affected_rows=int(neg_pb.sum()),
+                    )
+                )
+        if "dividend_yield" in df.columns:
+            neg_dy = df["dividend_yield"].dropna() < 0
+            if neg_dy.any():
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="negative_dividend_yield",
+                        severity=ValidationSeverity.ERROR,
+                        message="valuations.dividend_yield must be >= 0 when present",
+                        affected_rows=int(neg_dy.sum()),
+                    )
+                )
+        if "pe_status" in df.columns:
+            inv_denom = df["pe_status"].astype(str).str.upper() == "INVALID_DENOMINATOR"
+            if inv_denom.any():
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="valuation_invalid_denominator",
+                        severity=ValidationSeverity.INFO,
+                        message=(
+                            "valuations contains PE observations with non-positive/invalid "
+                            "denominator (normalized to NaN, not zero)"
+                        ),
+                        affected_rows=int(inv_denom.sum()),
+                    )
+                )
+        if security_master is not None and not security_master.empty:
+            sm_by_sym: dict[str, list[dict[str, Any]]] = {}
+            for rec in security_master.to_dict(orient="records"):
+                sm_by_sym.setdefault(str(rec["symbol"]).strip(), []).append(rec)
+            leaked_pre_ipo: list[str] = []
+            leaked_post_delist: list[str] = []
+            has_elig = "research_eligible" in df.columns
+            for row in df.itertuples(index=False):
+                if has_elig and not bool(getattr(row, "research_eligible", True)):
+                    continue
+                sym = str(row.symbol).strip()
+                sm_rows = sm_by_sym.get(sym)
+                if not sm_rows:
+                    continue
+                obs_d = (
+                    row.date.date() if isinstance(row.date, datetime | pd.Timestamp) else row.date
+                )
+                l_dates = [
+                    r["listing_date"].date()
+                    if isinstance(r["listing_date"], datetime | pd.Timestamp)
+                    else r["listing_date"]
+                    for r in sm_rows
+                    if r.get("listing_date") is not None and not pd.isna(r.get("listing_date"))
+                ]
+                d_dates = [
+                    r["delisting_date"].date()
+                    if isinstance(r["delisting_date"], datetime | pd.Timestamp)
+                    else r["delisting_date"]
+                    for r in sm_rows
+                    if r.get("delisting_date") is not None and not pd.isna(r.get("delisting_date"))
+                ]
+                if len(l_dates) == len(sm_rows) and l_dates and obs_d < min(l_dates):
+                    leaked_pre_ipo.append(f"{obs_d.isoformat()}:{sym}")
+                if len(d_dates) == len(sm_rows) and d_dates and obs_d >= max(d_dates):
+                    leaked_post_delist.append(f"{obs_d.isoformat()}:{sym}")
+            if leaked_pre_ipo:
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="valuation_pre_ipo_eligible_leak",
+                        severity=ValidationSeverity.ERROR,
+                        message="Research-eligible valuations contain rows prior to listing_date",
+                        affected_rows=len(leaked_pre_ipo),
+                        sample_keys=tuple(leaked_pre_ipo[:5]),
+                    )
+                )
+            if leaked_post_delist:
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="valuation_post_delisting_eligible_leak",
+                        severity=ValidationSeverity.ERROR,
+                        message="Research-eligible valuations contain rows on/after delisting_date",
+                        affected_rows=len(leaked_post_delist),
+                        sample_keys=tuple(leaked_post_delist[:5]),
+                    )
+                )
 
     @staticmethod
     def _check_total_return_prices(
@@ -1011,17 +1149,42 @@ class DataValidator:
         issues: list[ValidationIssue],
     ) -> None:
         DataValidator._check_finite_numeric_columns(ds_name, df, ("tr_close",), issues)
-        bad = df["tr_close"].isna() | (df["tr_close"] <= 0)
-        if bad.any():
-            issues.append(
-                ValidationIssue(
-                    dataset=ds_name,
-                    check="total_return_positive",
-                    severity=ValidationSeverity.ERROR,
-                    message="total_return_prices.tr_close must be strictly positive and non-null",
-                    affected_rows=int(bad.sum()),
+        flagged_mask = pd.Series(False, index=df.index)
+        if "is_adjustment_valid" in df.columns:
+            flagged_mask = ~df["is_adjustment_valid"].astype(bool)
+            if flagged_mask.any():
+                samples = tuple(
+                    f"{r.date}:{r.symbol}:{getattr(r, 'adjustment_status', 'INVALID')}"
+                    for r in df[flagged_mask].head(5).itertuples(index=False)
                 )
-            )
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="total_return_adjustment_discontinuity",
+                        severity=ValidationSeverity.WARNING,
+                        message=(
+                            "total_return_prices contains rows flagged for unsupported corporate "
+                            "actions or missing prices (no artificial return computed)"
+                        ),
+                        affected_rows=int(flagged_mask.sum()),
+                        sample_keys=samples,
+                    )
+                )
+        valid_rows = df[~flagged_mask]
+        if not valid_rows.empty:
+            bad = valid_rows["tr_close"].isna() | (valid_rows["tr_close"] <= 0)
+            if bad.any():
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="total_return_positive",
+                        severity=ValidationSeverity.ERROR,
+                        message=(
+                            "total_return_prices.tr_close must be strictly positive and non-null"
+                        ),
+                        affected_rows=int(bad.sum()),
+                    )
+                )
 
     @staticmethod
     def _check_fundamentals_pit(
@@ -1146,9 +1309,142 @@ class DataValidator:
                 raw_row_count=raw_count,
                 expected_start_date=expected_start_date,
                 expected_end_date=expected_end_date,
-                security_master=sec_master_df if ds == DatasetName.DAILY_PRICES.value else None,
+                security_master=(
+                    sec_master_df
+                    if ds in {DatasetName.DAILY_PRICES.value, DatasetName.VALUATIONS.value}
+                    else None
+                ),
                 trading_halts=halts_df if ds == DatasetName.DAILY_PRICES.value else None,
             )
+
+            # Cross-dataset readiness gate for total_return_prices (AUDIT-1.2B-001 & FINAL-004):
+            # 1. Verify every symbol marked is_adjustment_valid=True has COMPLETE corporate_actions
+            #    coverage whenever coverage/watermarks are tracked OR corporate_actions was never
+            #    fetched for a twquant_adjustments derived table.
+            # 2. Never mark total_return_ready=True if UNVERIFIED_CORPORATE_ACTIONS rows exist
+            #    or zero valid TRI observations exist.
+            if ds == DatasetName.TOTAL_RETURN_PRICES.value and not df.empty:
+                ca_ds = DatasetName.CORPORATE_ACTIONS.value
+                ca_cov_records = storage.read_coverage(ca_ds, tier=tier)
+                ca_wm = storage.read_watermarks(ca_ds, tier=tier)
+                has_ca_ds = bool(storage.list_versions(ca_ds, tier=tier))
+                is_derived_tr = str(ds_cov.source or "") == "twquant_adjustments"
+                should_check_cov = (
+                    ca_cov_records is not None or bool(ca_wm) or (is_derived_tr and not has_ca_ds)
+                )
+                tr_readiness_blocked = False
+
+                if should_check_cov:
+                    valid_tr = (
+                        df[df["is_adjustment_valid"].astype(bool)]
+                        if "is_adjustment_valid" in df.columns
+                        else df
+                    )
+                    unverified_valid_syms: list[str] = []
+                    for sym, grp in valid_tr.groupby("symbol"):
+                        sym_str = str(sym).strip()
+                        valid_d = [
+                            d.date() if isinstance(d, datetime | pd.Timestamp) else d
+                            for d in grp["date"].dropna().tolist()
+                        ]
+                        if not valid_d:
+                            continue
+                        assess = evaluate_symbol_coverage(
+                            ca_cov_records,
+                            dataset=ca_ds,
+                            symbol=sym_str,
+                            required_start=min(valid_d),
+                            required_end=max(valid_d),
+                            required_capabilities=FULL_CORPORATE_ACTION_CAPABILITIES,
+                            has_legacy_rows_without_metadata=has_ca_ds and (sym_str in ca_wm),
+                        )
+                        if assess.status != CoverageStatus.COMPLETE:
+                            unverified_valid_syms.append(f"{sym_str}({assess.status.value})")
+                    if unverified_valid_syms:
+                        tr_readiness_blocked = True
+                        ds_issues.append(
+                            ValidationIssue(
+                                dataset=ds,
+                                check="unverified_corporate_actions_coverage",
+                                severity=ValidationSeverity.ERROR,
+                                message=(
+                                    "total_return_prices marks symbol(s) as VALID without "
+                                    "COMPLETE corporate_actions coverage"
+                                ),
+                                affected_rows=len(unverified_valid_syms),
+                                sample_keys=tuple(unverified_valid_syms[:10]),
+                            )
+                        )
+
+                if "adjustment_status" in df.columns:
+                    unver_mask = (
+                        df["adjustment_status"].astype(str) == "UNVERIFIED_CORPORATE_ACTIONS"
+                    )
+                    if unver_mask.any():
+                        tr_readiness_blocked = True
+                        unver_syms = sorted(
+                            df.loc[unver_mask, "symbol"].astype(str).unique().tolist()
+                        )
+                        ds_issues.append(
+                            ValidationIssue(
+                                dataset=ds,
+                                check="unverified_total_return_observations",
+                                severity=ValidationSeverity.WARNING,
+                                message=(
+                                    "total_return_prices contains observation(s) flagged "
+                                    "UNVERIFIED_CORPORATE_ACTIONS due to incomplete coverage"
+                                ),
+                                affected_rows=int(unver_mask.sum()),
+                                sample_keys=tuple(unver_syms[:10]),
+                            )
+                        )
+
+                if "is_adjustment_valid" in df.columns:
+                    valid_count = int(df["is_adjustment_valid"].astype(bool).sum())
+                    if valid_count == 0:
+                        tr_readiness_blocked = True
+                        ds_issues.append(
+                            ValidationIssue(
+                                dataset=ds,
+                                check="no_valid_total_return_observations",
+                                severity=ValidationSeverity.WARNING,
+                                message=(
+                                    "total_return_prices contains 0 valid TRI observations; "
+                                    "total_return_ready is False"
+                                ),
+                                affected_rows=len(df),
+                            )
+                        )
+
+                if tr_readiness_blocked:
+                    err_cnt = sum(1 for i in ds_issues if i.severity == ValidationSeverity.ERROR)
+                    warn_cnt = sum(1 for i in ds_issues if i.severity == ValidationSeverity.WARNING)
+                    st_new, _ = _aggregate_status(
+                        error_count=err_cnt,
+                        warning_count=warn_cnt,
+                        row_count=ds_cov.row_count,
+                    )
+                    ds_cov = DatasetCoverageSummary(
+                        dataset=ds_cov.dataset,
+                        version=ds_cov.version,
+                        source=ds_cov.source,
+                        source_version=ds_cov.source_version,
+                        fetched_at=ds_cov.fetched_at,
+                        row_count=ds_cov.row_count,
+                        symbol_count=ds_cov.symbol_count,
+                        min_date=ds_cov.min_date,
+                        max_date=ds_cov.max_date,
+                        missing_trading_days=ds_cov.missing_trading_days,
+                        raw_row_count=ds_cov.raw_row_count,
+                        eligible_row_count=ds_cov.eligible_row_count,
+                        excluded_row_count=ds_cov.excluded_row_count,
+                        quarantined_row_count=ds_cov.quarantined_row_count,
+                        error_count=err_cnt,
+                        warning_count=warn_cnt,
+                        status=st_new,
+                        research_ready=False,
+                    )
+
             all_issues.extend(ds_issues)
             coverages.append(ds_cov)
 
@@ -1169,6 +1465,27 @@ class DataValidator:
         else:
             overall_status, overall_ready = ValidationStatus.PASS, True
 
+        cov_by_ds = {c.dataset: c for c in coverages}
+        raw_price_ready = bool(
+            (dp_c := cov_by_ds.get(DatasetName.DAILY_PRICES.value)) is not None
+            and dp_c.research_ready
+        )
+        tr_c = cov_by_ds.get(DatasetName.TOTAL_RETURN_PRICES.value)
+        has_tr_unverified_rows = any(
+            i.dataset == DatasetName.TOTAL_RETURN_PRICES.value
+            and i.check == "unverified_corporate_actions_coverage"
+            for i in all_issues
+        )
+        total_return_ready = bool(
+            raw_price_ready
+            and tr_c is not None
+            and tr_c.research_ready
+            and not has_tr_unverified_rows
+        )
+        adjusted_price_ready = total_return_ready
+        val_c = cov_by_ds.get(DatasetName.VALUATIONS.value)
+        valuation_ready = bool(val_c is not None and val_c.research_ready)
+
         return ValidationReport(
             passed=err_total == 0,
             issues=tuple(all_issues),
@@ -1177,4 +1494,8 @@ class DataValidator:
             validated_at=datetime.now(tz=TAIPEI_TZ),
             status=overall_status,
             research_ready=overall_ready,
+            raw_price_ready=raw_price_ready,
+            adjusted_price_ready=adjusted_price_ready,
+            total_return_ready=total_return_ready,
+            valuation_ready=valuation_ready,
         )

@@ -38,3 +38,5 @@ secrets/
 .DS_Store
 .vscode/
 .idea/
+*.swp
+*.swo

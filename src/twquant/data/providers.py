@@ -7,6 +7,7 @@ Authentication tokens are never logged, persisted in metadata, or embedded in er
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 import urllib.error
@@ -19,6 +20,18 @@ from typing import Any, Protocol, runtime_checkable
 
 import pandas as pd
 
+from twquant.data.corporate_actions import (
+    CorporateActionEventType,
+    CorporateActionValidationStatus,
+    classify_valuation_metric,
+    compute_event_id,
+    convert_stock_dividend_twd_to_share_ratio,
+    format_raw_valuation_value,
+    infer_split_ratio_from_reference_prices,
+    normalize_corporate_actions_frame,
+    parse_tw_par_value,
+)
+from twquant.data.coverage import FINMIND_CORPORATE_ACTION_CAPABILITIES
 from twquant.data.schemas import (
     MARKET_OPEN_TIME,
     DatasetName,
@@ -437,16 +450,26 @@ class FinMindProvider:
         http_client: HttpClient | None = None,
         min_request_interval_sec: float = 0.0,
         sleep_fn: Callable[[float], None] = time.sleep,
+        par_values: Mapping[str, float | None] | None = None,
     ) -> None:
         self._token = token
         self._http = http_client if http_client is not None else UrllibHttpClient()
         self._min_interval = max(0.0, float(min_request_interval_sec))
         self._sleep = sleep_fn
         self._last_request_ts: float | None = None
+        self._par_values: dict[str, float | None] = (
+            {str(k).strip(): v for k, v in par_values.items()} if par_values is not None else {}
+        )
+        self._last_fetch_capabilities: tuple[str, ...] | None = None
 
     @property
     def name(self) -> str:
         return "finmind"
+
+    @property
+    def last_fetch_capabilities(self) -> tuple[str, ...] | None:
+        """Exact capabilities verified on the most recent ``fetch()`` call."""
+        return self._last_fetch_capabilities
 
     def _throttle(self) -> None:
         if self._min_interval <= 0.0:
@@ -517,6 +540,8 @@ class FinMindProvider:
         if dataset == DatasetName.TRADING_CALENDAR.value:
             all_rows = self._request_rows(fm_dataset, start_date, end_date, None)
             return self._parse_trading_calendar(all_rows, start_date, end_date)
+        if dataset == DatasetName.CORPORATE_ACTIONS.value:
+            return self._fetch_all_corporate_actions(start_date, end_date, symbols)
 
         target_symbols: Sequence[str | None] = tuple(symbols) if symbols is not None else (None,)
         all_rows = []
@@ -527,11 +552,77 @@ class FinMindProvider:
             return self._parse_daily_prices(all_rows)
         if dataset == DatasetName.VALUATIONS.value:
             return self._parse_valuations(all_rows)
-        if dataset == DatasetName.CORPORATE_ACTIONS.value:
-            return self._parse_dividends(all_rows)
         if dataset == DatasetName.FUNDAMENTALS.value:
             return self._parse_fundamentals(all_rows)
         return self._parse_security_master(all_rows)
+
+    def _fetch_all_corporate_actions(
+        self,
+        start_date: date,
+        end_date: date | None,
+        symbols: Sequence[str] | None,
+    ) -> pd.DataFrame:
+        """Fetch FinMind dividends, splits/reverse-splits, and capital reductions.
+
+        Fixes AUDIT-1.2B-009:
+        - When ``symbols is None``, attempts all-market capital reduction fetch
+          (``TaiwanStockCapitalReductionReferencePrice``) instead of silently skipping it.
+          If FinMind rejects ``data_id=None`` (HTTP 400 on free tier), logs a warning and
+          removes ``CAPITAL_REDUCTION`` from ``last_fetch_capabilities`` so ``DataCoverage``
+          explicitly records ``PARTIAL`` instead of falsely asserting ``COMPLETE`` coverage.
+        """
+        logger = logging.getLogger(__name__)
+        verified_caps = list(FINMIND_CORPORATE_ACTION_CAPABILITIES)
+
+        target_symbols: Sequence[str | None] = tuple(symbols) if symbols is not None else (None,)
+        div_rows: list[dict[str, Any]] = []
+        for sym in target_symbols:
+            div_rows.extend(self._request_rows("TaiwanStockDividend", start_date, end_date, sym))
+        frames: list[pd.DataFrame] = [
+            self._parse_dividends(div_rows, par_values=self._par_values or None)
+        ]
+
+        sym_filter = {str(s).strip() for s in symbols} if symbols is not None else None
+        split_rows = self._request_rows("TaiwanStockSplitPrice", start_date, end_date, None)
+        if sym_filter is not None:
+            split_rows = [r for r in split_rows if str(r.get("stock_id", "")).strip() in sym_filter]
+        if split_rows:
+            frames.append(self._parse_splits(split_rows))
+
+        cap_rows: list[dict[str, Any]] = []
+        if symbols is not None:
+            for sym in symbols:
+                cap_rows.extend(
+                    self._request_rows(
+                        "TaiwanStockCapitalReductionReferencePrice", start_date, end_date, sym
+                    )
+                )
+        else:
+            try:
+                cap_rows.extend(
+                    self._request_rows(
+                        "TaiwanStockCapitalReductionReferencePrice", start_date, end_date, None
+                    )
+                )
+            except DataProviderError as exc:
+                logger.warning(
+                    "FinMind all-market TaiwanStockCapitalReductionReferencePrice unsupported "
+                    "for symbols=None (%s); omitting CAPITAL_REDUCTION from verified capabilities",
+                    exc,
+                )
+                verified_caps = [c for c in verified_caps if c != "CAPITAL_REDUCTION"]
+
+        self._last_fetch_capabilities = tuple(verified_caps)
+        if cap_rows:
+            frames.append(self._parse_capital_reductions(cap_rows))
+
+        non_empty = [f for f in frames if not f.empty]
+        if not non_empty:
+            return normalize_corporate_actions_frame(pd.DataFrame(), default_source=self.name)
+        combined = pd.concat(non_empty, ignore_index=True)
+        return normalize_dataframe_types(
+            combined, get_dataset_schema(DatasetName.CORPORATE_ACTIONS)
+        )
 
     @staticmethod
     def _empty_for_dataset(dataset: str) -> pd.DataFrame:
@@ -603,60 +694,436 @@ class FinMindProvider:
 
     @staticmethod
     def _parse_valuations(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
-        if not rows:
-            return pd.DataFrame(columns=["date", "symbol", "pe", "pb", "dividend_yield"])
-        parsed = [
-            {
-                "date": date.fromisoformat(str(row["date"])[:10]),
-                "symbol": str(row["stock_id"]).strip(),
-                "pe": parse_tw_number(row.get("PER")),
-                "pb": parse_tw_number(row.get("PBR")),
-                "dividend_yield": parse_tw_number(row.get("dividend_yield")),
-            }
-            for row in rows
+        """Parse FinMind TaiwanStockPER preserving raw values and 7-state classifications."""
+        cols = [
+            "date",
+            "symbol",
+            "pe",
+            "pb",
+            "dividend_yield",
+            "raw_pe",
+            "raw_pb",
+            "raw_dividend_yield",
+            "pe_status",
+            "pb_status",
+            "dividend_yield_status",
+            "source",
         ]
-        return normalize_dataframe_types(
-            pd.DataFrame(parsed), get_dataset_schema(DatasetName.VALUATIONS)
-        )
-
-    @staticmethod
-    def _parse_dividends(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
         if not rows:
-            return pd.DataFrame(
-                columns=[
-                    "symbol",
-                    "action_type",
-                    "ex_date",
-                    "payment_date",
-                    "cash_per_share",
-                    "share_ratio",
-                    "currency",
-                    "available_at",
-                ]
-            )
+            return pd.DataFrame(columns=cols)
         parsed: list[dict[str, Any]] = []
         for row in rows:
-            ex_raw = row.get("CashExDividendTradingDate") or row.get("date")
-            if not ex_raw:
-                continue
-            pay_raw = row.get("CashDividendPaymentDate")
-            cash = parse_tw_number(row.get("CashEarningsDistribution", 0.0))
-            if pd.isna(cash):
-                cash = 0.0
+            raw_pe = row.get("PER")
+            raw_pb = row.get("PBR")
+            raw_dy = row.get("dividend_yield")
+            pe_val, pe_status = classify_valuation_metric(raw_pe, metric="pe", source="finmind")
+            pb_val, pb_status = classify_valuation_metric(raw_pb, metric="pb", source="finmind")
+            dy_val, dy_status = classify_valuation_metric(
+                raw_dy, metric="dividend_yield", source="finmind"
+            )
             parsed.append(
                 {
+                    "date": date.fromisoformat(str(row["date"])[:10]),
                     "symbol": str(row["stock_id"]).strip(),
-                    "action_type": "CASH_DIVIDEND",
-                    "ex_date": date.fromisoformat(str(ex_raw)[:10]),
-                    "payment_date": date.fromisoformat(str(pay_raw)[:10]) if pay_raw else None,
-                    "cash_per_share": cash,
-                    "share_ratio": 1.0,
-                    "currency": Currency.TWD.value,
-                    "available_at": pd.NaT,
+                    "pe": pe_val,
+                    "pb": pb_val,
+                    "dividend_yield": dy_val,
+                    "raw_pe": format_raw_valuation_value(raw_pe),
+                    "raw_pb": format_raw_valuation_value(raw_pb),
+                    "raw_dividend_yield": format_raw_valuation_value(raw_dy),
+                    "pe_status": pe_status,
+                    "pb_status": pb_status,
+                    "dividend_yield_status": dy_status,
+                    "source": "finmind",
                 }
             )
         return normalize_dataframe_types(
-            pd.DataFrame(parsed), get_dataset_schema(DatasetName.CORPORATE_ACTIONS)
+            pd.DataFrame(parsed, columns=cols), get_dataset_schema(DatasetName.VALUATIONS)
+        )
+
+    @staticmethod
+    def _parse_announcement_ts(row: Mapping[str, Any]) -> datetime | None:
+        ann_d = str(row.get("AnnouncementDate") or "").strip()
+        if not ann_d or ann_d.lower() == "none":
+            return None
+        ann_t = str(row.get("AnnouncementTime") or "").strip()
+        parsed_d = date.fromisoformat(ann_d[:10])
+        if ann_t and ":" in ann_t:
+            parts = ann_t.split(":")
+            hh = int(parts[0])
+            mm = int(parts[1]) if len(parts) > 1 else 0
+            ss = int(parts[2]) if len(parts) > 2 else 0
+            return datetime(
+                parsed_d.year, parsed_d.month, parsed_d.day, hh, mm, ss, tzinfo=TAIPEI_TZ
+            )
+        return datetime(parsed_d.year, parsed_d.month, parsed_d.day, 0, 0, 0, tzinfo=TAIPEI_TZ)
+
+    @staticmethod
+    def _parse_dividends(
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        par_values: Mapping[str, float | None] | None = None,
+    ) -> pd.DataFrame:
+        """Parse FinMind TaiwanStockDividend into normalized corporate action rows.
+
+        Fixes AUDIT-1.2B-009:
+        - Preserves distinct ``CashExDividendTradingDate`` and ``StockExDividendTradingDate``;
+          NEVER substitutes a cash ex-dividend date for a missing stock ex-rights date
+          (pending/missing ex-dates are preserved explicitly as ``UNSUPPORTED_MISSING_TERMS``).
+        - NEVER hardcodes a 10 TWD par-value assumption when converting Taiwan TWD stock
+          dividends (``StockEarningsDistribution`` + ``StockStatutorySurplus``). Converts
+          ONLY when authoritative ``par_value_twd`` is provided (via row field or
+          ``par_values`` mapping, or later resolved against ``security_master`` in
+          ``DataSyncPipeline``); otherwise preserves ``NaN`` with ``UNSUPPORTED_MISSING_TERMS``.
+        """
+        if not rows:
+            return normalize_corporate_actions_frame(pd.DataFrame(), default_source="finmind")
+        parsed: list[dict[str, Any]] = []
+        for row in rows:
+            sym = str(row["stock_id"]).strip()
+            ann_dt = FinMindProvider._parse_announcement_ts(row)
+            has_exact_ann_time = bool(str(row.get("AnnouncementTime") or "").strip())
+            avail_ts: datetime | Any = (
+                ann_dt if (ann_dt is not None and has_exact_ann_time) else pd.NaT
+            )
+
+            filing_raw = str(row.get("date") or "").strip()
+            filing_d = date.fromisoformat(filing_raw[:10]) if len(filing_raw) >= 10 else None
+
+            cash_earn = parse_tw_number(row.get("CashEarningsDistribution", 0.0))
+            cash_surplus = parse_tw_number(row.get("CashStatutorySurplus", 0.0))
+            total_cash = (0.0 if pd.isna(cash_earn) else float(cash_earn)) + (
+                0.0 if pd.isna(cash_surplus) else float(cash_surplus)
+            )
+            cash_ex_raw = str(row.get("CashExDividendTradingDate") or "").strip()
+            pay_raw = str(row.get("CashDividendPaymentDate") or "").strip()
+            pay_d = date.fromisoformat(pay_raw[:10]) if len(pay_raw) >= 10 else None
+
+            stock_earn = parse_tw_number(row.get("StockEarningsDistribution", 0.0))
+            stock_surplus = parse_tw_number(row.get("StockStatutorySurplus", 0.0))
+            total_stock_twd = (0.0 if pd.isna(stock_earn) else float(stock_earn)) + (
+                0.0 if pd.isna(stock_surplus) else float(stock_surplus)
+            )
+            stock_ex_raw = str(row.get("StockExDividendTradingDate") or "").strip()
+            year_tag = str(row.get("year") or "").strip()
+
+            # Resolve authoritative par value if explicitly provided (never hardcoded 10.0)
+            row_par = parse_tw_par_value(row.get("par_value_twd"))
+            if row_par is None and par_values is not None:
+                row_par = parse_tw_par_value(par_values.get(sym))
+
+            # 1. Cash dividend (uses ONLY CashExDividendTradingDate)
+            if total_cash > 0.0:
+                if len(cash_ex_raw) >= 10:
+                    ex_d = date.fromisoformat(cash_ex_raw[:10])
+                    parsed.append(
+                        {
+                            "event_id": compute_event_id(
+                                sym, CorporateActionEventType.CASH_DIVIDEND.value, ex_d
+                            ),
+                            "symbol": sym,
+                            "event_type": CorporateActionEventType.CASH_DIVIDEND.value,
+                            "action_type": CorporateActionEventType.CASH_DIVIDEND.value,
+                            "announcement_at": ann_dt if ann_dt is not None else pd.NaT,
+                            "available_at": avail_ts,
+                            "effective_date": ex_d,
+                            "ex_date": ex_d,
+                            "payment_date": pay_d,
+                            "cash_per_old_share": total_cash,
+                            "shares_after_per_old_share": 1.0,
+                            "cash_per_share": total_cash,
+                            "share_ratio": 1.0,
+                            "currency": Currency.TWD.value,
+                            "source": "finmind",
+                            "source_event_id": f"{sym}:{ex_d.isoformat()}:{year_tag}:cash",
+                            "revision": 0,
+                            "validation_status": CorporateActionValidationStatus.VERIFIED.value,
+                            "notes": f"year={year_tag}" if year_tag else None,
+                        }
+                    )
+                elif filing_d is not None:
+                    # Preserve pending/incomplete event explicitly without fabricating ex_date
+                    parsed.append(
+                        {
+                            "event_id": compute_event_id(
+                                sym,
+                                CorporateActionEventType.CASH_DIVIDEND.value,
+                                filing_d,
+                                source_event_id=f"{sym}:pending_cash:{filing_d.isoformat()}:{year_tag}",
+                            ),
+                            "symbol": sym,
+                            "event_type": CorporateActionEventType.CASH_DIVIDEND.value,
+                            "action_type": CorporateActionEventType.CASH_DIVIDEND.value,
+                            "announcement_at": ann_dt if ann_dt is not None else pd.NaT,
+                            "available_at": avail_ts,
+                            "effective_date": filing_d,
+                            "ex_date": filing_d,
+                            "payment_date": pay_d,
+                            "cash_per_old_share": float("nan"),
+                            "shares_after_per_old_share": float("nan"),
+                            "cash_per_share": float("nan"),
+                            "share_ratio": float("nan"),
+                            "currency": Currency.TWD.value,
+                            "source": "finmind",
+                            "source_event_id": (
+                                f"{sym}:pending_cash:{filing_d.isoformat()}:{year_tag}"
+                            ),
+                            "revision": 0,
+                            "validation_status": (
+                                CorporateActionValidationStatus.UNSUPPORTED_MISSING_TERMS.value
+                            ),
+                            "notes": (
+                                f"pending_or_missing_cash_ex_date;raw_cash_twd={total_cash}"
+                                + (f";year={year_tag}" if year_tag else "")
+                            ),
+                        }
+                    )
+
+            # 2. Stock dividend (uses ONLY StockExDividendTradingDate; NEVER borrows cash_ex_raw)
+            if total_stock_twd > 0.0:
+                if len(stock_ex_raw) >= 10:
+                    ex_d = date.fromisoformat(stock_ex_raw[:10])
+                    share_ratio, val_status, conv_note = convert_stock_dividend_twd_to_share_ratio(
+                        total_stock_twd, par_value_twd=row_par
+                    )
+                    parsed.append(
+                        {
+                            "event_id": compute_event_id(
+                                sym, CorporateActionEventType.STOCK_DIVIDEND.value, ex_d
+                            ),
+                            "symbol": sym,
+                            "event_type": CorporateActionEventType.STOCK_DIVIDEND.value,
+                            "action_type": CorporateActionEventType.STOCK_DIVIDEND.value,
+                            "announcement_at": ann_dt if ann_dt is not None else pd.NaT,
+                            "available_at": avail_ts,
+                            "effective_date": ex_d,
+                            "ex_date": ex_d,
+                            "payment_date": None,
+                            "cash_per_old_share": 0.0
+                            if val_status == CorporateActionValidationStatus.VERIFIED.value
+                            else float("nan"),
+                            "shares_after_per_old_share": share_ratio,
+                            "cash_per_share": 0.0
+                            if val_status == CorporateActionValidationStatus.VERIFIED.value
+                            else float("nan"),
+                            "share_ratio": share_ratio,
+                            "currency": Currency.TWD.value,
+                            "source": "finmind",
+                            "source_event_id": f"{sym}:{ex_d.isoformat()}:{year_tag}:stock",
+                            "revision": 0,
+                            "validation_status": val_status,
+                            "notes": conv_note + (f";year={year_tag}" if year_tag else ""),
+                        }
+                    )
+                elif filing_d is not None:
+                    # Missing StockExDividendTradingDate: NEVER borrow CashExDividendTradingDate!
+                    parsed.append(
+                        {
+                            "event_id": compute_event_id(
+                                sym,
+                                CorporateActionEventType.STOCK_DIVIDEND.value,
+                                filing_d,
+                                source_event_id=f"{sym}:pending_stock:{filing_d.isoformat()}:{year_tag}",
+                            ),
+                            "symbol": sym,
+                            "event_type": CorporateActionEventType.STOCK_DIVIDEND.value,
+                            "action_type": CorporateActionEventType.STOCK_DIVIDEND.value,
+                            "announcement_at": ann_dt if ann_dt is not None else pd.NaT,
+                            "available_at": avail_ts,
+                            "effective_date": filing_d,
+                            "ex_date": filing_d,
+                            "payment_date": None,
+                            "cash_per_old_share": float("nan"),
+                            "shares_after_per_old_share": float("nan"),
+                            "cash_per_share": float("nan"),
+                            "share_ratio": float("nan"),
+                            "currency": Currency.TWD.value,
+                            "source": "finmind",
+                            "source_event_id": (
+                                f"{sym}:pending_stock:{filing_d.isoformat()}:{year_tag}"
+                            ),
+                            "revision": 0,
+                            "validation_status": (
+                                CorporateActionValidationStatus.UNSUPPORTED_MISSING_TERMS.value
+                            ),
+                            "notes": (
+                                f"pending_or_missing_stock_ex_date;raw_stock_twd={total_stock_twd}"
+                                + (f";year={year_tag}" if year_tag else "")
+                            ),
+                        }
+                    )
+
+            # 3. Rights issue (uses ONLY StockExDividendTradingDate; NEVER borrows cash_ex_raw)
+            cap_inc_shares = parse_tw_number(row.get("TotalNumberOfCashCapitalIncrease", 0.0))
+            sub_rate = parse_tw_number(row.get("CashIncreaseSubscriptionRate", 0.0))
+            sub_price = parse_tw_number(row.get("CashIncreaseSubscriptionpRrice", 0.0))
+            has_rights_issue = (not pd.isna(cap_inc_shares) and float(cap_inc_shares) > 0.0) or (
+                not pd.isna(sub_rate) and float(sub_rate) > 0.0
+            )
+            if has_rights_issue:
+                if len(stock_ex_raw) >= 10:
+                    ex_d = date.fromisoformat(stock_ex_raw[:10])
+                    parsed.append(
+                        {
+                            "event_id": compute_event_id(
+                                sym, CorporateActionEventType.RIGHTS_ISSUE.value, ex_d
+                            ),
+                            "symbol": sym,
+                            "event_type": CorporateActionEventType.RIGHTS_ISSUE.value,
+                            "action_type": CorporateActionEventType.RIGHTS_ISSUE.value,
+                            "announcement_at": ann_dt if ann_dt is not None else pd.NaT,
+                            "available_at": avail_ts,
+                            "effective_date": ex_d,
+                            "ex_date": ex_d,
+                            "payment_date": None,
+                            "cash_per_old_share": float("nan"),
+                            "shares_after_per_old_share": float("nan"),
+                            "cash_per_share": float("nan"),
+                            "share_ratio": float("nan"),
+                            "currency": Currency.TWD.value,
+                            "source": "finmind",
+                            "source_event_id": f"{sym}:{ex_d.isoformat()}:{year_tag}:rights",
+                            "revision": 0,
+                            "validation_status": (
+                                CorporateActionValidationStatus.UNSUPPORTED_EVENT_TYPE.value
+                            ),
+                            "notes": (
+                                f"rights_issue;sub_rate={sub_rate};sub_price={sub_price};"
+                                f"total_new_shares={cap_inc_shares}"
+                            ),
+                        }
+                    )
+                elif filing_d is not None:
+                    parsed.append(
+                        {
+                            "event_id": compute_event_id(
+                                sym,
+                                CorporateActionEventType.RIGHTS_ISSUE.value,
+                                filing_d,
+                                source_event_id=f"{sym}:pending_rights:{filing_d.isoformat()}:{year_tag}",
+                            ),
+                            "symbol": sym,
+                            "event_type": CorporateActionEventType.RIGHTS_ISSUE.value,
+                            "action_type": CorporateActionEventType.RIGHTS_ISSUE.value,
+                            "announcement_at": ann_dt if ann_dt is not None else pd.NaT,
+                            "available_at": avail_ts,
+                            "effective_date": filing_d,
+                            "ex_date": filing_d,
+                            "payment_date": None,
+                            "cash_per_old_share": float("nan"),
+                            "shares_after_per_old_share": float("nan"),
+                            "cash_per_share": float("nan"),
+                            "share_ratio": float("nan"),
+                            "currency": Currency.TWD.value,
+                            "source": "finmind",
+                            "source_event_id": (
+                                f"{sym}:pending_rights:{filing_d.isoformat()}:{year_tag}"
+                            ),
+                            "revision": 0,
+                            "validation_status": (
+                                CorporateActionValidationStatus.UNSUPPORTED_MISSING_TERMS.value
+                            ),
+                            "notes": (
+                                f"pending_or_missing_rights_ex_date;sub_rate={sub_rate};"
+                                f"sub_price={sub_price};total_new_shares={cap_inc_shares}"
+                            ),
+                        }
+                    )
+
+        if not parsed:
+            return normalize_corporate_actions_frame(pd.DataFrame(), default_source="finmind")
+        return normalize_dataframe_types(
+            normalize_corporate_actions_frame(pd.DataFrame(parsed), default_source="finmind"),
+            get_dataset_schema(DatasetName.CORPORATE_ACTIONS),
+        )
+
+    @staticmethod
+    def _parse_splits(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
+        """Parse FinMind TaiwanStockSplitPrice (ETF splits, reverse splits, par-value splits)."""
+        if not rows:
+            return normalize_corporate_actions_frame(pd.DataFrame(), default_source="finmind")
+        parsed: list[dict[str, Any]] = []
+        for row in rows:
+            sym = str(row["stock_id"]).strip()
+            ex_d = date.fromisoformat(str(row["date"])[:10])
+            raw_type = str(row.get("type") or "").strip()
+            before_p = parse_tw_number(row.get("before_price"))
+            after_p = parse_tw_number(row.get("after_price"))
+            ev_type, ratio, val_status = infer_split_ratio_from_reference_prices(
+                float(before_p) if not pd.isna(before_p) else float("nan"),
+                float(after_p) if not pd.isna(after_p) else float("nan"),
+                raw_type,
+            )
+            parsed.append(
+                {
+                    "event_id": compute_event_id(sym, ev_type, ex_d),
+                    "symbol": sym,
+                    "event_type": ev_type,
+                    "action_type": ev_type,
+                    "announcement_at": pd.NaT,
+                    "available_at": pd.NaT,
+                    "effective_date": ex_d,
+                    "ex_date": ex_d,
+                    "payment_date": None,
+                    "cash_per_old_share": 0.0,
+                    "shares_after_per_old_share": ratio if ratio is not None else float("nan"),
+                    "cash_per_share": 0.0,
+                    "share_ratio": ratio if ratio is not None else float("nan"),
+                    "currency": Currency.TWD.value,
+                    "source": "finmind",
+                    "source_event_id": f"{sym}:{ex_d.isoformat()}:{raw_type}",
+                    "revision": 0,
+                    "validation_status": val_status,
+                    "notes": f"raw_type={raw_type};before_price={before_p};after_price={after_p}",
+                }
+            )
+        return normalize_dataframe_types(
+            normalize_corporate_actions_frame(pd.DataFrame(parsed), default_source="finmind"),
+            get_dataset_schema(DatasetName.CORPORATE_ACTIONS),
+        )
+
+    @staticmethod
+    def _parse_capital_reductions(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
+        """Parse FinMind TaiwanStockCapitalReductionReferencePrice without fabricating terms."""
+        if not rows:
+            return normalize_corporate_actions_frame(pd.DataFrame(), default_source="finmind")
+        parsed: list[dict[str, Any]] = []
+        for row in rows:
+            sym = str(row["stock_id"]).strip()
+            eff_d = date.fromisoformat(str(row["date"])[:10])
+            before_p = parse_tw_number(row.get("ClosingPriceonTheLastTradingDay"))
+            after_p = parse_tw_number(row.get("PostReductionReferencePrice"))
+            reason = str(row.get("ReasonforCapitalReduction") or "").strip()
+            parsed.append(
+                {
+                    "event_id": compute_event_id(
+                        sym, CorporateActionEventType.CAPITAL_REDUCTION.value, eff_d
+                    ),
+                    "symbol": sym,
+                    "event_type": CorporateActionEventType.CAPITAL_REDUCTION.value,
+                    "action_type": CorporateActionEventType.CAPITAL_REDUCTION.value,
+                    "announcement_at": pd.NaT,
+                    "available_at": pd.NaT,
+                    "effective_date": eff_d,
+                    "ex_date": eff_d,
+                    "payment_date": None,
+                    "cash_per_old_share": float("nan"),
+                    "shares_after_per_old_share": float("nan"),
+                    "cash_per_share": float("nan"),
+                    "share_ratio": float("nan"),
+                    "currency": Currency.TWD.value,
+                    "source": "finmind",
+                    "source_event_id": f"{sym}:{eff_d.isoformat()}:cap_red",
+                    "revision": 0,
+                    "validation_status": (
+                        CorporateActionValidationStatus.UNSUPPORTED_MISSING_TERMS.value
+                    ),
+                    "notes": f"reason={reason};before_price={before_p};after_price={after_p}",
+                }
+            )
+        return normalize_dataframe_types(
+            normalize_corporate_actions_frame(pd.DataFrame(parsed), default_source="finmind"),
+            get_dataset_schema(DatasetName.CORPORATE_ACTIONS),
         )
 
     @staticmethod
@@ -798,6 +1265,9 @@ class TWSEProvider:
 
     STOCK_DAY_URL = "https://www.twse.com.tw/exchangeReport/STOCK_DAY"
     FMTQIK_URL = "https://www.twse.com.tw/exchangeReport/FMTQIK"
+    EX_RIGHT_URL = "https://www.twse.com.tw/rwd/zh/exRight/TWT49U"
+    CAP_RED_URL = "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU"
+    VALUATIONS_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU"
     LISTED_INFO_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
     ETF_INFO_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap47_L"
     DELISTED_URL = "https://openapi.twse.com.tw/v1/company/suspendListingCsvAndHtml"
@@ -843,11 +1313,30 @@ class TWSEProvider:
             return self._fetch_trading_calendar(start_date, resolved_end)
         if dataset == DatasetName.SECURITY_MASTER.value:
             return self._fetch_security_master(start_date, symbols)
+        if dataset == DatasetName.VALUATIONS.value:
+            if symbols is None:
+                raise ValueError("TWSEProvider requires explicit symbols for BWIBBU queries")
+            if len(symbols) == 0:
+                return pd.DataFrame(
+                    columns=[
+                        "date",
+                        "symbol",
+                        "pe",
+                        "pb",
+                        "dividend_yield",
+                        "pe_status",
+                        "pb_status",
+                        "dividend_yield_status",
+                        "source",
+                    ]
+                )
+            return self.fetch_valuations(start_date, resolved_end, symbols)
         if dataset != DatasetName.DAILY_PRICES.value:
             supported = [
                 DatasetName.DAILY_PRICES.value,
                 DatasetName.TRADING_CALENDAR.value,
                 DatasetName.SECURITY_MASTER.value,
+                DatasetName.VALUATIONS.value,
             ]
             raise DataProviderError(
                 f"TWSEProvider does not support dataset {dataset!r}; supported: {supported}"
@@ -952,68 +1441,204 @@ class TWSEProvider:
                     trading_set.add(row_date)
         return _build_calendar_frame(trading_set, start_date, end_date, market="TWSE")
 
-    def fetch_daily_quotes(
+    def fetch_ex_right_dividend(
         self,
-        trading_day: date,
+        start_date: date,
+        end_date: date,
         symbols: Sequence[str] | None = None,
     ) -> pd.DataFrame:
-        """Fetch canonical total-market TPEx dailyQuotes (exact shares & exact TWD incl. block).
-
-        Unlike ``tradingStock`` (which reports rounded 千股/千元 and excludes block trades per
-        official TPEx footnote '以上資料不含上櫃股票鉅額交易'), ``dailyQuotes`` reports exact
-        ``成交股數`` and ``成交金額(元)`` matching TWQuant's canonical total-market semantics.
-        """
-        if symbols is not None and len(symbols) == 0:
-            return _empty_daily_prices_df()
+        """Fetch official TWSE ex-dividend/ex-rights calculation table (TWT49U)."""
         sym_filter = {str(s).strip() for s in symbols} if symbols is not None else None
         self._throttle()
         payload = self._http.get_json(
-            self.DAILY_QUOTES_FULL_URL,
-            params={"date": trading_day.strftime("%Y/%m/%d"), "response": "json"},
+            self.EX_RIGHT_URL,
+            params={
+                "startDate": start_date.strftime("%Y%m%d"),
+                "endDate": end_date.strftime("%Y%m%d"),
+                "response": "json",
+            },
         )
-        if not isinstance(payload, Mapping) or "tables" not in payload:
-            raise DataProviderError(f"Unexpected TPEx dailyQuotes response for {trading_day}")
-        tables = payload.get("tables") or []
-        if not tables:
-            return _empty_daily_prices_df()
-        parsed_rows: list[dict[str, Any]] = []
-        for rec in tables[0].get("data", []):
-            if len(rec) < 10:
+        if not isinstance(payload, Mapping):
+            raise DataProviderError("Unexpected TWSE TWT49U response format")
+        stat = str(payload.get("stat", "")).strip()
+        if stat != "OK":
+            if stat in _TWSE_EMPTY_STATUSES:
+                return pd.DataFrame()
+            raise DataProviderError(f"TWSE TWT49U API error: stat={stat!r}")
+        rows: list[dict[str, Any]] = []
+        for rec in payload.get("data", []):
+            if len(rec) < 11:
                 continue
-            sym = str(rec[0]).strip()
+            sym = str(rec[1]).strip()
             if sym_filter is not None and sym not in sym_filter:
                 continue
-            close_p = parse_tw_number(rec[2])
-            open_p = parse_tw_number(rec[4])
-            high_p = parse_tw_number(rec[5])
-            low_p = parse_tw_number(rec[6])
-            shares = _parse_volume_shares(rec[8], multiplier=1)
-            turnover_twd = parse_tw_number(rec[9])
-            is_halted, status, norm_close = _classify_bar_status(
-                volume=shares,
-                open_p=open_p,
-                close_p=close_p,
+            ex_d = parse_roc_date(
+                str(rec[0]).replace("年", "/").replace("月", "/").replace("日", "")
             )
-            parsed_rows.append(
+            rows.append(
                 {
-                    "date": trading_day,
+                    "ex_date": ex_d,
                     "symbol": sym,
-                    "open": open_p,
-                    "high": high_p,
-                    "low": low_p,
-                    "close": norm_close,
-                    "volume": shares,
-                    "turnover": 0.0 if shares == 0 else turnover_twd,
-                    "is_halted": is_halted,
-                    "trading_status": status,
-                    "market": "TPEX",
-                    "currency": Currency.TWD.value,
+                    "name": str(rec[2]).strip(),
+                    "before_price": parse_tw_number(rec[3]),
+                    "after_price": parse_tw_number(rec[4]),
+                    "dividend_value": parse_tw_number(rec[5]),
+                    "kind": str(rec[6]).strip(),
+                    "reference_price": parse_tw_number(rec[10]),
+                    "source": "twse",
                 }
             )
-        if not parsed_rows:
-            return _empty_daily_prices_df()
+        return pd.DataFrame(rows)
+
+    def fetch_capital_reductions(
+        self,
+        start_date: date,
+        end_date: date,
+        symbols: Sequence[str] | None = None,
+    ) -> pd.DataFrame:
+        """Fetch official TWSE capital reduction reference table (TWTAUU)."""
+        sym_filter = {str(s).strip() for s in symbols} if symbols is not None else None
+        self._throttle()
+        payload = self._http.get_json(
+            self.CAP_RED_URL,
+            params={
+                "startDate": start_date.strftime("%Y%m%d"),
+                "endDate": end_date.strftime("%Y%m%d"),
+                "response": "json",
+            },
+        )
+        if not isinstance(payload, Mapping):
+            raise DataProviderError("Unexpected TWSE TWTAUU response format")
+        stat = str(payload.get("stat", "")).strip()
+        if stat != "OK":
+            if stat in _TWSE_EMPTY_STATUSES:
+                return normalize_corporate_actions_frame(pd.DataFrame(), default_source="twse")
+            raise DataProviderError(f"TWSE TWTAUU API error: stat={stat!r}")
+        parsed: list[dict[str, Any]] = []
+        for rec in payload.get("data", []):
+            if len(rec) < 10:
+                continue
+            sym = str(rec[1]).strip()
+            if sym_filter is not None and sym not in sym_filter:
+                continue
+            eff_d = parse_roc_date(str(rec[0]))
+            before_p = parse_tw_number(rec[3])
+            after_p = parse_tw_number(rec[4])
+            reason = str(rec[9]).strip()
+            parsed.append(
+                {
+                    "event_id": compute_event_id(
+                        sym, CorporateActionEventType.CAPITAL_REDUCTION.value, eff_d
+                    ),
+                    "symbol": sym,
+                    "event_type": CorporateActionEventType.CAPITAL_REDUCTION.value,
+                    "action_type": CorporateActionEventType.CAPITAL_REDUCTION.value,
+                    "announcement_at": pd.NaT,
+                    "available_at": pd.NaT,
+                    "effective_date": eff_d,
+                    "ex_date": eff_d,
+                    "payment_date": None,
+                    "cash_per_old_share": float("nan"),
+                    "shares_after_per_old_share": float("nan"),
+                    "cash_per_share": float("nan"),
+                    "share_ratio": float("nan"),
+                    "currency": Currency.TWD.value,
+                    "source": "twse",
+                    "source_event_id": f"{sym}:{eff_d.isoformat()}:twtauu",
+                    "revision": 0,
+                    "validation_status": (
+                        CorporateActionValidationStatus.UNSUPPORTED_MISSING_TERMS.value
+                    ),
+                    "notes": f"reason={reason};before_price={before_p};after_price={after_p}",
+                }
+            )
+        if not parsed:
+            return normalize_corporate_actions_frame(pd.DataFrame(), default_source="twse")
         return normalize_dataframe_types(
-            pd.DataFrame(parsed_rows), get_dataset_schema(DatasetName.DAILY_PRICES)
+            normalize_corporate_actions_frame(pd.DataFrame(parsed), default_source="twse"),
+            get_dataset_schema(DatasetName.CORPORATE_ACTIONS),
+        )
+
+    def fetch_valuations(
+        self,
+        start_date: date,
+        end_date: date,
+        symbols: Sequence[str],
+    ) -> pd.DataFrame:
+        """Fetch official TWSE daily PE, PB, and dividend yield (BWIBBU)."""
+        cols = [
+            "date",
+            "symbol",
+            "pe",
+            "pb",
+            "dividend_yield",
+            "raw_pe",
+            "raw_pb",
+            "raw_dividend_yield",
+            "pe_status",
+            "pb_status",
+            "dividend_yield_status",
+            "source",
+        ]
+        months = _iter_month_starts(start_date, end_date)
+        parsed_rows: list[dict[str, Any]] = []
+        for sym in symbols:
+            for month_start in months:
+                self._throttle()
+                payload = self._http.get_json(
+                    self.VALUATIONS_URL,
+                    params={
+                        "date": month_start.strftime("%Y%m%d"),
+                        "stockNo": sym,
+                        "response": "json",
+                    },
+                )
+                if not isinstance(payload, Mapping):
+                    raise DataProviderError("Unexpected TWSE BWIBBU response format")
+                stat = str(payload.get("stat", "")).strip()
+                if stat != "OK":
+                    if stat in _TWSE_EMPTY_STATUSES:
+                        continue
+                    raise DataProviderError(
+                        f"TWSE BWIBBU API error for {sym} ({month_start}): stat={stat!r}"
+                    )
+                for rec in payload.get("data", []):
+                    if len(rec) < 5:
+                        continue
+                    row_date = parse_roc_date(
+                        str(rec[0]).replace("年", "/").replace("月", "/").replace("日", "")
+                    )
+                    if not (start_date <= row_date <= end_date):
+                        continue
+                    dy_val, dy_status = classify_valuation_metric(
+                        rec[1], metric="dividend_yield", source="twse"
+                    )
+                    pe_val, pe_status = classify_valuation_metric(
+                        rec[3], metric="pe", source="twse"
+                    )
+                    pb_val, pb_status = classify_valuation_metric(
+                        rec[4], metric="pb", source="twse"
+                    )
+                    parsed_rows.append(
+                        {
+                            "date": row_date,
+                            "symbol": str(sym).strip(),
+                            "pe": pe_val,
+                            "pb": pb_val,
+                            "dividend_yield": dy_val,
+                            "raw_pe": format_raw_valuation_value(rec[3]),
+                            "raw_pb": format_raw_valuation_value(rec[4]),
+                            "raw_dividend_yield": format_raw_valuation_value(rec[1]),
+                            "pe_status": pe_status,
+                            "pb_status": pb_status,
+                            "dividend_yield_status": dy_status,
+                            "source": "twse",
+                        }
+                    )
+        if not parsed_rows:
+            return pd.DataFrame(columns=cols)
+        return normalize_dataframe_types(
+            pd.DataFrame(parsed_rows, columns=cols), get_dataset_schema(DatasetName.VALUATIONS)
         )
 
     def _fetch_security_master(
@@ -1051,12 +1676,15 @@ class TWSEProvider:
                 continue
             ipo = parse_compact_gregorian_date(row.get("上市日期"))
             eff = ipo if ipo is not None else start_date
+            parsed_par = parse_tw_par_value(row.get("普通股每股面額"))
             records[sym] = {
                 "symbol": sym,
                 "name": str(row.get("公司簡稱") or row.get("公司名稱") or "").strip(),
                 "market": "TWSE",
                 "security_type": "common_stock",
                 "industry": str(row.get("產業別", "")).strip(),
+                "par_value_twd": parsed_par,
+                "par_value_provenance": "CURRENT_SNAPSHOT" if parsed_par is not None else "UNKNOWN",
                 "listing_date": ipo,
                 "delisting_date": None,
                 "effective_date": eff,
@@ -1139,6 +1767,8 @@ class TPExProvider:
 
     DAILY_QUOTE_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock"
     DAILY_QUOTES_FULL_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes"
+    EX_RIGHT_URL = "https://www.tpex.org.tw/web/stock/exright/dailyquo/exDailyQ_result.php"
+    VALUATIONS_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/peQryDate"
     LISTED_INFO_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
 
     def __init__(
@@ -1360,6 +1990,166 @@ class TPExProvider:
             pd.DataFrame(parsed_rows), get_dataset_schema(DatasetName.DAILY_PRICES)
         )
 
+    def fetch_ex_right_dividend(
+        self,
+        start_date: date,
+        end_date: date,
+        symbols: Sequence[str] | None = None,
+    ) -> pd.DataFrame:
+        """Fetch official TPEx ex-dividend/ex-rights table (exDailyQ_result.php)."""
+        sym_filter = {str(s).strip() for s in symbols} if symbols is not None else None
+        roc_start = f"{start_date.year - 1911}/{start_date.month:02d}/{start_date.day:02d}"
+        roc_end = f"{end_date.year - 1911}/{end_date.month:02d}/{end_date.day:02d}"
+        self._throttle()
+        payload = self._http.get_json(
+            self.EX_RIGHT_URL,
+            params={"l": "zh-tw", "d": roc_start, "ed": roc_end},
+        )
+        if not isinstance(payload, Mapping) or "tables" not in payload:
+            raise DataProviderError("Unexpected TPEx exDailyQ response format")
+        tables = payload.get("tables") or []
+        if not tables:
+            return normalize_corporate_actions_frame(pd.DataFrame(), default_source="tpex")
+        parsed: list[dict[str, Any]] = []
+        for rec in tables[0].get("data", []):
+            if len(rec) < 15:
+                continue
+            sym = str(rec[1]).strip()
+            if sym_filter is not None and sym not in sym_filter:
+                continue
+            ex_d = parse_roc_date(str(rec[0]))
+            cash_val = parse_tw_number(rec[13])
+            bonus_per_1000 = parse_tw_number(rec[14])
+            if not pd.isna(cash_val) and float(cash_val) > 0.0:
+                parsed.append(
+                    {
+                        "event_id": compute_event_id(
+                            sym, CorporateActionEventType.CASH_DIVIDEND.value, ex_d
+                        ),
+                        "symbol": sym,
+                        "event_type": CorporateActionEventType.CASH_DIVIDEND.value,
+                        "action_type": CorporateActionEventType.CASH_DIVIDEND.value,
+                        "announcement_at": pd.NaT,
+                        "available_at": pd.NaT,
+                        "effective_date": ex_d,
+                        "ex_date": ex_d,
+                        "payment_date": None,
+                        "cash_per_old_share": float(cash_val),
+                        "shares_after_per_old_share": 1.0,
+                        "cash_per_share": float(cash_val),
+                        "share_ratio": 1.0,
+                        "currency": Currency.TWD.value,
+                        "source": "tpex",
+                        "source_event_id": f"{sym}:{ex_d.isoformat()}:tpex_cash",
+                        "revision": 0,
+                        "validation_status": CorporateActionValidationStatus.VERIFIED.value,
+                        "notes": f"before_price={rec[3]};after_price={rec[4]}",
+                    }
+                )
+            if not pd.isna(bonus_per_1000) and float(bonus_per_1000) > 0.0:
+                ratio = 1.0 + float(bonus_per_1000) / 1000.0
+                parsed.append(
+                    {
+                        "event_id": compute_event_id(
+                            sym, CorporateActionEventType.STOCK_DIVIDEND.value, ex_d
+                        ),
+                        "symbol": sym,
+                        "event_type": CorporateActionEventType.STOCK_DIVIDEND.value,
+                        "action_type": CorporateActionEventType.STOCK_DIVIDEND.value,
+                        "announcement_at": pd.NaT,
+                        "available_at": pd.NaT,
+                        "effective_date": ex_d,
+                        "ex_date": ex_d,
+                        "payment_date": None,
+                        "cash_per_old_share": 0.0,
+                        "shares_after_per_old_share": ratio,
+                        "cash_per_share": 0.0,
+                        "share_ratio": ratio,
+                        "currency": Currency.TWD.value,
+                        "source": "tpex",
+                        "source_event_id": f"{sym}:{ex_d.isoformat()}:tpex_stock",
+                        "revision": 0,
+                        "validation_status": CorporateActionValidationStatus.VERIFIED.value,
+                        "notes": (
+                            f"bonus_per_1000={bonus_per_1000};before_price={rec[3]};"
+                            f"after_price={rec[4]}"
+                        ),
+                    }
+                )
+        if not parsed:
+            return normalize_corporate_actions_frame(pd.DataFrame(), default_source="tpex")
+        return normalize_dataframe_types(
+            normalize_corporate_actions_frame(pd.DataFrame(parsed), default_source="tpex"),
+            get_dataset_schema(DatasetName.CORPORATE_ACTIONS),
+        )
+
+    def fetch_valuations(
+        self,
+        trading_day: date,
+        symbols: Sequence[str] | None = None,
+    ) -> pd.DataFrame:
+        """Fetch official TPEx daily PE, PB, and dividend yield (peQryDate)."""
+        cols = [
+            "date",
+            "symbol",
+            "pe",
+            "pb",
+            "dividend_yield",
+            "raw_pe",
+            "raw_pb",
+            "raw_dividend_yield",
+            "pe_status",
+            "pb_status",
+            "dividend_yield_status",
+            "source",
+        ]
+        if symbols is not None and len(symbols) == 0:
+            return pd.DataFrame(columns=cols)
+        sym_filter = {str(s).strip() for s in symbols} if symbols is not None else None
+        self._throttle()
+        payload = self._http.get_json(
+            self.VALUATIONS_URL,
+            params={"date": trading_day.strftime("%Y/%m/%d"), "response": "json"},
+        )
+        if not isinstance(payload, Mapping) or "tables" not in payload:
+            raise DataProviderError(f"Unexpected TPEx peQryDate response for {trading_day}")
+        tables = payload.get("tables") or []
+        if not tables:
+            return pd.DataFrame(columns=cols)
+        parsed_rows: list[dict[str, Any]] = []
+        for rec in tables[0].get("data", []):
+            if len(rec) < 7:
+                continue
+            sym = str(rec[0]).strip()
+            if sym_filter is not None and sym not in sym_filter:
+                continue
+            pe_val, pe_status = classify_valuation_metric(rec[2], metric="pe", source="tpex")
+            dy_val, dy_status = classify_valuation_metric(
+                rec[5], metric="dividend_yield", source="tpex"
+            )
+            pb_val, pb_status = classify_valuation_metric(rec[6], metric="pb", source="tpex")
+            parsed_rows.append(
+                {
+                    "date": trading_day,
+                    "symbol": sym,
+                    "pe": pe_val,
+                    "pb": pb_val,
+                    "dividend_yield": dy_val,
+                    "raw_pe": format_raw_valuation_value(rec[2]),
+                    "raw_pb": format_raw_valuation_value(rec[6]),
+                    "raw_dividend_yield": format_raw_valuation_value(rec[5]),
+                    "pe_status": pe_status,
+                    "pb_status": pb_status,
+                    "dividend_yield_status": dy_status,
+                    "source": "tpex",
+                }
+            )
+        if not parsed_rows:
+            return pd.DataFrame(columns=cols)
+        return normalize_dataframe_types(
+            pd.DataFrame(parsed_rows, columns=cols), get_dataset_schema(DatasetName.VALUATIONS)
+        )
+
     def _fetch_security_master(
         self,
         start_date: date,
@@ -1392,6 +2182,7 @@ class TPExProvider:
                 continue
             ipo = parse_compact_gregorian_date(row.get("DateOfListing"))
             eff = ipo if ipo is not None else start_date
+            parsed_tpex_par = parse_tw_par_value(row.get("ParValueOfCommonStock"))
             parsed.append(
                 {
                     "symbol": sym,
@@ -1401,6 +2192,10 @@ class TPExProvider:
                     "market": "TPEX",
                     "security_type": "common_stock",
                     "industry": str(row.get("SecuritiesIndustryCode", "")).strip(),
+                    "par_value_twd": parsed_tpex_par,
+                    "par_value_provenance": (
+                        "CURRENT_SNAPSHOT" if parsed_tpex_par is not None else "UNKNOWN"
+                    ),
                     "listing_date": ipo,
                     "delisting_date": None,
                     "effective_date": eff,

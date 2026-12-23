@@ -85,9 +85,14 @@ class CorporateActionType(StrEnum):
 
     CASH_DIVIDEND = "CASH_DIVIDEND"
     STOCK_DIVIDEND = "STOCK_DIVIDEND"
-    SPLIT = "SPLIT"
+    STOCK_SPLIT = "STOCK_SPLIT"
+    REVERSE_SPLIT = "REVERSE_SPLIT"
+    SPLIT = "SPLIT"  # Legacy alias retained for P0/P1 backward compatibility
     CAPITAL_REDUCTION = "CAPITAL_REDUCTION"
+    RIGHTS_ISSUE = "RIGHTS_ISSUE"
+    MERGER = "MERGER"
     DELISTING = "DELISTING"
+    OTHER = "OTHER"
 
 
 def ensure_taipei_datetime(dt: datetime, field_name: str) -> datetime:
@@ -241,10 +246,22 @@ def _validate_research_scope_prices(
     df: pd.DataFrame,
     allowed_markets: tuple[str, ...],
     label: str,
+    *,
+    strict_require_metadata: bool = False,
 ) -> None:
     """Prevent out-of-scope or quarantined observations from entering MarketDataView."""
     if df.empty:
         return
+    if strict_require_metadata and (
+        "research_eligible" not in df.columns
+        or "market" not in df.columns
+        or df["research_eligible"].isna().any()
+        or df["market"].isna().any()
+    ):
+        raise ValueError(
+            f"{label} lacks required research-scope metadata ('research_eligible', 'market'); "
+            "legacy datasets cannot silently bypass research-scope validation"
+        )
     if "research_eligible" in df.columns:
         ineligible = ~df["research_eligible"].astype(bool)
         if ineligible.any():
@@ -322,10 +339,25 @@ class CorporateAction:
     ex_date: date
     available_at: datetime
     payment_date: date | None = None
-    cash_per_share: float = 0.0
-    share_ratio: float = 1.0
+    cash_per_share: float | None = 0.0
+    share_ratio: float | None = 1.0
     currency: Currency = Currency.TWD
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
+    event_id: str | None = None
+    announcement_at: datetime | None = None
+    effective_date: date | None = None
+    source: str | None = None
+    source_event_id: str | None = None
+    revision: int = 0
+    validation_status: str = "VERIFIED"
+
+    @property
+    def cash_per_old_share(self) -> float | None:
+        return self.cash_per_share
+
+    @property
+    def shares_after_per_old_share(self) -> float | None:
+        return self.share_ratio
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "symbol", _validate_non_empty_str(self.symbol, "symbol"))
@@ -334,23 +366,60 @@ class CorporateAction:
             "available_at",
             ensure_taipei_datetime(self.available_at, "available_at"),
         )
+        if self.announcement_at is not None:
+            object.__setattr__(
+                self,
+                "announcement_at",
+                ensure_taipei_datetime(self.announcement_at, "announcement_at"),
+            )
         if not isinstance(self.ex_date, date) or isinstance(self.ex_date, datetime):
             raise TypeError("ex_date must be a datetime.date")
+        if self.effective_date is not None:
+            if not isinstance(self.effective_date, date) or isinstance(
+                self.effective_date, datetime
+            ):
+                raise TypeError("effective_date must be a datetime.date or None")
+        else:
+            object.__setattr__(self, "effective_date", self.ex_date)
         if self.payment_date is not None:
             if not isinstance(self.payment_date, date) or isinstance(self.payment_date, datetime):
                 raise TypeError("payment_date must be a datetime.date or None")
             if self.payment_date < self.ex_date:
                 raise ValueError("payment_date must be on or after ex_date")
-        object.__setattr__(
-            self,
-            "cash_per_share",
-            _validate_finite_float(self.cash_per_share, "cash_per_share", min_value=0.0),
-        )
-        object.__setattr__(
-            self,
-            "share_ratio",
-            _validate_finite_float(self.share_ratio, "share_ratio", strictly_positive=True),
-        )
+        val_status_upper = str(self.validation_status).upper()
+        allow_missing_terms = val_status_upper in {
+            "UNSUPPORTED_MISSING_TERMS",
+            "UNSUPPORTED_EVENT_TYPE",
+            "INVALID",
+        }
+        is_invalid_record = val_status_upper == "INVALID"
+        if self.cash_per_share is None:
+            if not allow_missing_terms:
+                raise ValueError("cash_per_share cannot be None for supported corporate action")
+        else:
+            object.__setattr__(
+                self,
+                "cash_per_share",
+                _validate_finite_float(
+                    self.cash_per_share,
+                    "cash_per_share",
+                    min_value=None if is_invalid_record else 0.0,
+                ),
+            )
+        if self.share_ratio is None:
+            if not allow_missing_terms:
+                raise ValueError("share_ratio cannot be None for supported corporate action")
+        else:
+            object.__setattr__(
+                self,
+                "share_ratio",
+                _validate_finite_float(
+                    self.share_ratio,
+                    "share_ratio",
+                    strictly_positive=not is_invalid_record,
+                ),
+            )
+        object.__setattr__(self, "revision", _validate_int(self.revision, "revision", min_value=0))
         object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
 
@@ -372,6 +441,8 @@ class MarketSnapshot:
     currency: Currency = Currency.TWD
     corporate_actions: tuple[CorporateAction, ...] = ()
     is_synthetic: bool = False
+    research_markets: tuple[str, ...] = DEFAULT_RESEARCH_MARKETS
+    strict_research_scope: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.trading_date, date) or isinstance(self.trading_date, datetime):
@@ -404,6 +475,14 @@ class MarketSnapshot:
             allow_null=True,
         )
         _validate_delisting_dates_not_leaked(bars_raw, as_of, "MarketSnapshot.bars")
+        allowed_mkts = tuple(str(m).upper() for m in self.research_markets)
+        object.__setattr__(self, "research_markets", allowed_mkts)
+        _validate_research_scope_prices(
+            bars_raw,
+            allowed_mkts,
+            "MarketSnapshot.bars",
+            strict_require_metadata=self.strict_research_scope,
+        )
         object.__setattr__(self, "bars", _shallow_cow_handle(bars_raw))
 
         actions = tuple(self.corporate_actions)
@@ -446,6 +525,7 @@ class MarketDataView:
     currency: Currency = Currency.TWD
     is_synthetic: bool = False
     research_markets: tuple[str, ...] = DEFAULT_RESEARCH_MARKETS
+    strict_research_scope: bool = False
 
     def __post_init__(self) -> None:
         as_of = ensure_taipei_datetime(self.as_of, "as_of")
@@ -467,7 +547,12 @@ class MarketDataView:
         _validate_intraday_bar_availability(prices_raw, as_of, "MarketDataView.prices")
         allowed_mkts = tuple(str(m).upper() for m in self.research_markets)
         object.__setattr__(self, "research_markets", allowed_mkts)
-        _validate_research_scope_prices(prices_raw, allowed_mkts, "MarketDataView.prices")
+        _validate_research_scope_prices(
+            prices_raw,
+            allowed_mkts,
+            "MarketDataView.prices",
+            strict_require_metadata=self.strict_research_scope,
+        )
         object.__setattr__(self, "prices", _shallow_cow_handle(prices_raw))
 
         tr_raw = object.__getattribute__(self, "total_return_prices")
@@ -481,6 +566,12 @@ class MarketDataView:
                 tr_raw, as_of, "MarketDataView.total_return_prices", required=False
             )
             _validate_intraday_bar_availability(tr_raw, as_of, "MarketDataView.total_return_prices")
+            _validate_research_scope_prices(
+                tr_raw,
+                allowed_mkts,
+                "MarketDataView.total_return_prices",
+                strict_require_metadata=self.strict_research_scope,
+            )
             object.__setattr__(self, "total_return_prices", _shallow_cow_handle(tr_raw))
 
         fund_raw = object.__getattribute__(self, "fundamentals")
@@ -506,6 +597,12 @@ class MarketDataView:
             _validate_date_column_not_after(val_raw, as_of.date(), "MarketDataView.valuations")
             _validate_available_at_column(
                 val_raw, as_of, "MarketDataView.valuations", required=True
+            )
+            _validate_research_scope_prices(
+                val_raw,
+                allowed_mkts,
+                "MarketDataView.valuations",
+                strict_require_metadata=self.strict_research_scope,
             )
             object.__setattr__(self, "valuations", _shallow_cow_handle(val_raw))
 

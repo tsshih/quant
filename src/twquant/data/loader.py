@@ -7,8 +7,25 @@ from datetime import date, datetime
 
 import pandas as pd
 
+from twquant.data.adjustments import (
+    DEFAULT_TRI_BASE,
+    compute_adjusted_and_total_return_series,
+)
 from twquant.data.calendar import TaiwanTradingCalendar
-from twquant.data.schemas import DEFAULT_RESEARCH_MARKETS, DatasetName, StorageTier
+from twquant.data.corporate_actions import deduplicate_corporate_actions
+from twquant.data.coverage import (
+    FULL_CORPORATE_ACTION_CAPABILITIES,
+    CoverageAssessment,
+    compute_coverage_sha256,
+    evaluate_symbol_coverage,
+)
+from twquant.data.schemas import (
+    DEFAULT_RESEARCH_MARKETS,
+    DatasetName,
+    StorageTier,
+    get_dataset_schema,
+    normalize_dataframe_types,
+)
 from twquant.data.storage import ParquetDuckDBStorage
 from twquant.domain import (
     TAIPEI_TZ,
@@ -38,12 +55,16 @@ class PointInTimeDataLoader:
         tier: StorageTier = StorageTier.PROCESSED,
         is_synthetic: bool = False,
         research_markets: Sequence[str] = DEFAULT_RESEARCH_MARKETS,
+        strict_research_scope: bool = False,
     ) -> None:
         self._storage = storage
         self._calendar = calendar
         self._tier = StorageTier(tier)
         self._is_synthetic = is_synthetic
         self._research_markets = tuple(str(m).upper() for m in research_markets)
+        self._strict_research_scope = strict_research_scope
+        # Per-instance bounded PIT cache keyed by dependency versions (no global state)
+        self._pit_tr_cache: dict[tuple[object, ...], pd.DataFrame] = {}
 
     def _has_dataset(self, dataset: DatasetName) -> bool:
         return bool(self._storage.list_versions(dataset.value, tier=self._tier))
@@ -197,6 +218,11 @@ class PointInTimeDataLoader:
         if df.empty:
             return ()
 
+        # Deduplicate multi-provider records and resolve latest PIT revision <= as_of
+        df = deduplicate_corporate_actions(df, as_of=as_of)
+        if df.empty:
+            return ()
+
         actions: list[CorporateAction] = []
         for row in df.itertuples(index=False):
             avail = row.available_at
@@ -206,16 +232,42 @@ class PointInTimeDataLoader:
                 if (row.payment_date is None or pd.isna(row.payment_date))
                 else row.payment_date
             )
+            ann_raw = getattr(row, "announcement_at", None)
+            ann_dt = (
+                None
+                if (ann_raw is None or pd.isna(ann_raw))
+                else (
+                    ann_raw.to_pydatetime() if isinstance(ann_raw, pd.Timestamp) else ann_raw
+                ).astimezone(TAIPEI_TZ)
+            )
+            eff_raw = getattr(row, "effective_date", None)
+            eff_d = None if (eff_raw is None or pd.isna(eff_raw)) else eff_raw
+            cash_raw = getattr(row, "cash_per_share", None)
+            cash_val = None if (cash_raw is None or pd.isna(cash_raw)) else float(cash_raw)
+            ratio_raw = getattr(row, "share_ratio", None)
+            ratio_val = None if (ratio_raw is None or pd.isna(ratio_raw)) else float(ratio_raw)
+            act_type_str = str(getattr(row, "action_type", getattr(row, "event_type", "OTHER")))
+            try:
+                act_enum = CorporateActionType(act_type_str)
+            except ValueError:
+                act_enum = CorporateActionType.OTHER
             actions.append(
                 CorporateAction(
                     symbol=str(row.symbol),
-                    action_type=CorporateActionType(str(row.action_type)),
+                    action_type=act_enum,
                     ex_date=row.ex_date,
                     payment_date=pay_date,
                     available_at=avail_dt.astimezone(TAIPEI_TZ),
-                    cash_per_share=float(row.cash_per_share),
-                    share_ratio=float(row.share_ratio),
+                    cash_per_share=cash_val,
+                    share_ratio=ratio_val,
                     currency=Currency(str(row.currency)),
+                    event_id=getattr(row, "event_id", None),
+                    announcement_at=ann_dt,
+                    effective_date=eff_d,
+                    source=getattr(row, "source", None),
+                    source_event_id=getattr(row, "source_event_id", None),
+                    revision=int(getattr(row, "revision", 0) or 0),
+                    validation_status=str(getattr(row, "validation_status", "VERIFIED")),
                 )
             )
         return tuple(actions)
@@ -275,6 +327,14 @@ class PointInTimeDataLoader:
         params.append(cutoff)
 
         if enforce_research_scope:
+            if self._strict_research_scope and (
+                "research_eligible" not in cols or "market" not in cols
+            ):
+                raise ValueError(
+                    f"Dataset {dataset.value!r} lacks required research-scope columns "
+                    "('research_eligible', 'market'); legacy datasets cannot silently bypass "
+                    "research-scope validation"
+                )
             if "research_eligible" in cols:
                 clauses.append("research_eligible = TRUE")
             if "market" in cols and self._research_markets:
@@ -310,6 +370,265 @@ class PointInTimeDataLoader:
             return cutoff
         return min(cutoff, max(candidates))
 
+    def _is_materialized_tr_pit_compatible(
+        self,
+        cutoff: datetime,
+        max_date: date | None,
+    ) -> bool:
+        """Check whether materialized ``total_return_prices`` is strictly PIT-safe at ``cutoff``.
+
+        Returns False (forcing authoritative on-the-fly PIT calculation) whenever:
+        - Materialized metadata does not match current ``daily_prices``, ``corporate_actions``,
+          ``security_master``, ``corporate_actions_coverage_sha256``, or ``research_markets``.
+        - ``corporate_actions`` contains ANY row with ``available_at IS NULL``.
+        - ``corporate_actions`` contains ANY row with ``available_at > cutoff`` whose
+          ``ex_date <= max_date`` (future revision or late-arriving event that may have
+          contaminated a latest-version materialized table).
+        - ``corporate_actions`` contains ANY late-arriving event whose ``available_at`` is
+          after ``ex_date`` market close and ``ex_date <= max_date``.
+        """
+        if not self._has_dataset(DatasetName.TOTAL_RETURN_PRICES):
+            return False
+
+        tr_rec = self._storage.get_version_record(
+            DatasetName.TOTAL_RETURN_PRICES.value, tier=self._tier
+        )
+        meta = tr_rec.metadata
+        has_ca = self._has_dataset(DatasetName.CORPORATE_ACTIONS)
+
+        if str(meta.get("source", "")) != "twquant_adjustments":
+            if not has_ca:
+                # Manually supplied non-derived table without corporate_actions dataset
+                return True
+            ca_check = self._storage.read(DatasetName.CORPORATE_ACTIONS.value, tier=self._tier)
+            # Legacy P0/P1 fixture schema without ex_date uses materialized table; otherwise PIT
+            return not ca_check.empty and "ex_date" not in ca_check.columns
+
+        # For twquant_adjustments tables, ALWAYS verify ALL dependencies regardless of whether
+        # corporate_actions exists (AUDIT-1.2B-FINAL-005).
+        dp_ver = (
+            self._storage.get_version_record(
+                DatasetName.DAILY_PRICES.value, tier=self._tier
+            ).version
+            if self._has_dataset(DatasetName.DAILY_PRICES)
+            else None
+        )
+        if meta.get("daily_prices_version") != dp_ver:
+            return False
+
+        sm_ver = (
+            self._storage.get_version_record(
+                DatasetName.SECURITY_MASTER.value, tier=self._tier
+            ).version
+            if self._has_dataset(DatasetName.SECURITY_MASTER)
+            else None
+        )
+        if meta.get("security_master_version") != sm_ver:
+            return False
+
+        ca_ver = (
+            self._storage.get_version_record(
+                DatasetName.CORPORATE_ACTIONS.value, tier=self._tier
+            ).version
+            if has_ca
+            else None
+        )
+        if meta.get("corporate_actions_version") != ca_ver:
+            return False
+
+        cov_records = self._storage.read_coverage(
+            DatasetName.CORPORATE_ACTIONS.value, tier=self._tier
+        )
+        if meta.get("corporate_actions_coverage_sha256") != compute_coverage_sha256(cov_records):
+            return False
+
+        stored_mkts = tuple(str(m).upper() for m in (meta.get("research_markets") or ()))
+        if stored_mkts != self._research_markets:
+            return False
+
+        if max_date is None:
+            return True
+
+        # Check for late-arriving historical daily_prices rows (strictly before cutoff.date())
+        # affecting <= max_date (today's not-yet-closed intraday bar is filtered by available_at)
+        if self._has_dataset(DatasetName.DAILY_PRICES):
+            dp_cols = self._storage.get_columns(DatasetName.DAILY_PRICES.value, tier=self._tier)
+            if "date" in dp_cols and "available_at" in dp_cols:
+                late_dp = self._storage.query_dataset(
+                    DatasetName.DAILY_PRICES.value,
+                    where_sql=(
+                        "date <= ? AND date < ? AND (available_at IS NULL OR available_at > ?)"
+                    ),
+                    params=[max_date, cutoff.date(), cutoff],
+                    tier=self._tier,
+                )
+                if not late_dp.empty:
+                    return False
+
+        if not has_ca:
+            return True
+
+        # Check for NaT available_at OR future revision / late event affecting <= max_date
+        ca_all = self._storage.read(DatasetName.CORPORATE_ACTIONS.value, tier=self._tier)
+        if ca_all.empty:
+            return True
+        if "ex_date" not in ca_all.columns:
+            return True
+        if "available_at" not in ca_all.columns or ca_all["available_at"].isna().any():
+            return False
+
+        for row in ca_all.itertuples(index=False):
+            ex_d = getattr(row, "ex_date", None)
+            if ex_d is None or pd.isna(ex_d):
+                continue
+            ex_date_obj = ex_d.date() if isinstance(ex_d, datetime | pd.Timestamp) else ex_d
+            if ex_date_obj > max_date:
+                continue
+            raw_av = getattr(row, "available_at", None)
+            if raw_av is None or pd.isna(raw_av):
+                return False
+            av_dt = ensure_taipei_datetime(
+                raw_av.to_pydatetime() if isinstance(raw_av, pd.Timestamp) else raw_av,
+                "available_at",
+            )
+            if av_dt > cutoff:
+                return False
+        return True
+
+    def _compute_pit_total_return_prices(
+        self,
+        cutoff: datetime,
+        min_date: date | None,
+        max_date: date | None,
+        empty_window: bool,
+    ) -> pd.DataFrame:
+        """Authoritative PIT calculation path for ``total_return_prices`` (AUDIT-1.2B-002)."""
+        schema = get_dataset_schema(DatasetName.TOTAL_RETURN_PRICES)
+        if empty_window or max_date is None:
+            return normalize_dataframe_types(
+                compute_adjusted_and_total_return_series(pd.DataFrame(), None),
+                schema,
+            )
+
+        dp_ver = (
+            self._storage.get_version_record(
+                DatasetName.DAILY_PRICES.value, tier=self._tier
+            ).version
+            if self._has_dataset(DatasetName.DAILY_PRICES)
+            else None
+        )
+        ca_ver = (
+            self._storage.get_version_record(
+                DatasetName.CORPORATE_ACTIONS.value, tier=self._tier
+            ).version
+            if self._has_dataset(DatasetName.CORPORATE_ACTIONS)
+            else None
+        )
+        sm_ver = (
+            self._storage.get_version_record(
+                DatasetName.SECURITY_MASTER.value, tier=self._tier
+            ).version
+            if self._has_dataset(DatasetName.SECURITY_MASTER)
+            else None
+        )
+        cov_records = self._storage.read_coverage(
+            DatasetName.CORPORATE_ACTIONS.value, tier=self._tier
+        )
+        cov_sha = compute_coverage_sha256(cov_records)
+        cache_key = (
+            int(cutoff.timestamp() * 1_000_000),
+            min_date,
+            max_date,
+            dp_ver,
+            ca_ver,
+            sm_ver,
+            cov_sha,
+            self._research_markets,
+            self._strict_research_scope,
+        )
+        cached = self._pit_tr_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        # 1. Select eligible raw daily_prices up to max_date with available_at <= cutoff
+        hist_prices = self._query_dated_pit_table(
+            DatasetName.DAILY_PRICES,
+            cutoff,
+            None,
+            max_date,
+            False,
+            enforce_research_scope=True,
+        )
+        if hist_prices.empty:
+            out = normalize_dataframe_types(
+                compute_adjusted_and_total_return_series(hist_prices, None),
+                schema,
+            )
+            return out
+
+        # 2. Select corporate_actions available at cutoff
+        ca_df: pd.DataFrame | None = None
+        if self._has_dataset(DatasetName.CORPORATE_ACTIONS):
+            ca_df = self._storage.query_dataset(
+                DatasetName.CORPORATE_ACTIONS.value,
+                where_sql="available_at IS NOT NULL AND available_at <= ?",
+                params=[cutoff],
+                order_by="ex_date ASC, symbol ASC",
+                tier=self._tier,
+            )
+
+        # 3. Evaluate corporate action coverage readiness (consistent with sync.py FINAL-004):
+        # enforce whenever coverage/watermarks exist OR corporate_actions was never fetched.
+        coverage_assessments: dict[str, CoverageAssessment] | None = None
+        ca_wm = self._storage.read_watermarks(DatasetName.CORPORATE_ACTIONS.value, tier=self._tier)
+        has_ca_ds = self._has_dataset(DatasetName.CORPORATE_ACTIONS)
+        if cov_records is not None or ca_wm or not has_ca_ds:
+            coverage_assessments = {}
+            for sym, grp in hist_prices.groupby("symbol"):
+                sym_str = str(sym).strip()
+                valid_d = [
+                    d.date() if isinstance(d, datetime | pd.Timestamp) else d
+                    for d in grp["date"].dropna().tolist()
+                ]
+                if not valid_d:
+                    continue
+                coverage_assessments[sym_str] = evaluate_symbol_coverage(
+                    cov_records,
+                    dataset=DatasetName.CORPORATE_ACTIONS.value,
+                    symbol=sym_str,
+                    required_start=min(valid_d),
+                    required_end=max(valid_d),
+                    required_capabilities=FULL_CORPORATE_ACTION_CAPABILITIES,
+                    has_legacy_rows_without_metadata=has_ca_ds and (sym_str in ca_wm),
+                )
+
+        # 4. Authoritative pure PIT calculation
+        base_idx = DEFAULT_TRI_BASE
+        if self._has_dataset(DatasetName.TOTAL_RETURN_PRICES):
+            meta_base = self._storage.get_version_record(
+                DatasetName.TOTAL_RETURN_PRICES.value, tier=self._tier
+            ).metadata.get("base_index")
+            if meta_base is not None:
+                base_idx = float(meta_base)
+
+        derived = compute_adjusted_and_total_return_series(
+            hist_prices,
+            ca_df,
+            base_index=base_idx,
+            as_of=cutoff,
+            research_markets=self._research_markets,
+            require_eligibility_metadata=self._strict_research_scope,
+            coverage_assessments=coverage_assessments,
+        )
+        if min_date is not None and not derived.empty:
+            derived = derived[derived["date"] >= min_date].reset_index(drop=True)
+
+        normalized = normalize_dataframe_types(derived, schema)
+        if len(self._pit_tr_cache) >= 64:
+            self._pit_tr_cache.clear()
+        self._pit_tr_cache[cache_key] = normalized
+        return normalized
+
     def view(
         self,
         as_of: datetime,
@@ -334,14 +653,29 @@ class PointInTimeDataLoader:
 
         tr_prices: pd.DataFrame | None = None
         if self._has_dataset(DatasetName.TOTAL_RETURN_PRICES):
-            tr_prices = self._query_dated_pit_table(
-                DatasetName.TOTAL_RETURN_PRICES, cutoff, min_date, max_date, empty_window
-            )
+            if self._is_materialized_tr_pit_compatible(cutoff, max_date):
+                tr_prices = self._query_dated_pit_table(
+                    DatasetName.TOTAL_RETURN_PRICES,
+                    cutoff,
+                    min_date,
+                    max_date,
+                    empty_window,
+                    enforce_research_scope=True,
+                )
+            else:
+                tr_prices = self._compute_pit_total_return_prices(
+                    cutoff, min_date, max_date, empty_window
+                )
 
         valuations: pd.DataFrame | None = None
         if self._has_dataset(DatasetName.VALUATIONS):
             valuations = self._query_dated_pit_table(
-                DatasetName.VALUATIONS, cutoff, min_date, max_date, empty_window
+                DatasetName.VALUATIONS,
+                cutoff,
+                min_date,
+                max_date,
+                empty_window,
+                enforce_research_scope=True,
             )
 
         fundamentals = self._load_pit_fundamentals(cutoff)
@@ -366,6 +700,7 @@ class PointInTimeDataLoader:
             currency=Currency.TWD,
             is_synthetic=self._is_synthetic,
             research_markets=self._research_markets,
+            strict_research_scope=self._strict_research_scope,
         )
 
     def snapshot(self, as_of: datetime) -> MarketSnapshot:
@@ -374,6 +709,14 @@ class PointInTimeDataLoader:
         trading_day = cutoff.date()
 
         cols = self._require_columns(DatasetName.DAILY_PRICES, ("date", "available_at"))
+        if self._strict_research_scope and (
+            "research_eligible" not in cols or "market" not in cols
+        ):
+            raise ValueError(
+                f"Dataset {DatasetName.DAILY_PRICES.value!r} lacks required research-scope "
+                "columns ('research_eligible', 'market'); legacy datasets cannot silently bypass "
+                "research-scope validation in snapshot()"
+            )
         clauses = ["date = ?", "available_at IS NOT NULL AND available_at <= ?"]
         params: list[object] = [trading_day, cutoff]
         if "research_eligible" in cols:
@@ -430,4 +773,6 @@ class PointInTimeDataLoader:
             currency=Currency.TWD,
             corporate_actions=actions,
             is_synthetic=self._is_synthetic,
+            research_markets=self._research_markets,
+            strict_research_scope=self._strict_research_scope,
         )
