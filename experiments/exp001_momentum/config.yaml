@@ -1,0 +1,48 @@
+experiment:
+  name: exp001_momentum
+  seed: 42
+  run_id: null
+
+data:
+  path: ./data
+  research_markets:
+    - TWSE
+    - TPEX
+  strict_research_scope: true
+  benchmark_symbol: "0050"
+  start_date: null
+  end_date: null
+
+universe:
+  security_types:
+    - common_stock
+  exclude_etf: true
+  min_listing_days: null
+  min_price: null
+  min_avg_turnover: null
+
+factors:
+  windows:
+    - 20
+    - 60
+    - 120
+  allow_verified_suspension_inside_window: true
+
+labels:
+  horizons:
+    - 1
+    - 5
+    - 10
+    - 20
+
+analysis:
+  min_cross_section_size: 5
+  quantiles: 2
+  supported_quantiles:
+    - 2
+    - 3
+    - 5
+  rolling_ic_window: 20
+
+output:
+  base_dir: ./outputs/exp001_momentum
