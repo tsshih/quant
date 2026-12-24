@@ -139,6 +139,8 @@ def _build_synthetic_panel(n_symbols: int, n_sessions: int, seed: int = 42) -> P
         tr_open_exit=tr_open_exit,
         tr_status=tr_status,
         tr_is_valid=tr_is_valid,
+        has_tri_segment_id=False,
+        tr_segment_id=np.zeros((n_sessions, n_symbols), dtype=np.int32),
         has_ca_coverage_metadata=False,
         ca_coverage_records=(),
         ca_coverage_by_symbol={},

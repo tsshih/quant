@@ -218,6 +218,9 @@ def normalize_corporate_actions_frame(
     if df.empty:
         return pd.DataFrame(columns=canonical_cols)
 
+    has_continuity_col = "identity_continuity_verified" in df.columns
+    if has_continuity_col:
+        canonical_cols = [*canonical_cols, "identity_continuity_verified"]
     rows: list[dict[str, Any]] = []
     for rec in df.to_dict(orient="records"):
         symbol = str(rec["symbol"]).strip()
@@ -285,29 +288,33 @@ def normalize_corporate_actions_frame(
         notes = rec.get("notes")
         notes_str = None if (notes is None or pd.isna(notes)) else str(notes)
 
-        rows.append(
-            {
-                "event_id": event_id,
-                "symbol": symbol,
-                "event_type": event_type,
-                "action_type": action_type,
-                "announcement_at": ann_at,
-                "available_at": avail_at,
-                "effective_date": eff_d,
-                "ex_date": ex_d,
-                "payment_date": pay_d,
-                "cash_per_old_share": cash_val,
-                "shares_after_per_old_share": ratio_val,
-                "cash_per_share": cash_val,
-                "share_ratio": ratio_val,
-                "currency": currency,
-                "source": source,
-                "source_event_id": src_event_id_str,
-                "revision": revision,
-                "validation_status": val_status,
-                "notes": notes_str,
-            }
-        )
+        row_dict: dict[str, Any] = {
+            "event_id": event_id,
+            "symbol": symbol,
+            "event_type": event_type,
+            "action_type": action_type,
+            "announcement_at": ann_at,
+            "available_at": avail_at,
+            "effective_date": eff_d,
+            "ex_date": ex_d,
+            "payment_date": pay_d,
+            "cash_per_old_share": cash_val,
+            "shares_after_per_old_share": ratio_val,
+            "cash_per_share": cash_val,
+            "share_ratio": ratio_val,
+            "currency": currency,
+            "source": source,
+            "source_event_id": src_event_id_str,
+            "revision": revision,
+            "validation_status": val_status,
+            "notes": notes_str,
+        }
+        if has_continuity_col:
+            raw_cont = rec.get("identity_continuity_verified")
+            row_dict["identity_continuity_verified"] = (
+                bool(raw_cont) if (raw_cont is not None and not pd.isna(raw_cont)) else False
+            )
+        rows.append(row_dict)
 
     out = pd.DataFrame(rows, columns=canonical_cols)
     return out

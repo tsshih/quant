@@ -31,6 +31,7 @@ from twquant.data.adjustments import (
     compute_adjusted_and_total_return_series,
     compute_incremental_adjusted_and_total_return,
     compute_single_day_gross_return,
+    compute_tri_window_return,
 )
 from twquant.data.calendar import TaiwanTradingCalendar
 from twquant.data.corporate_actions import (
@@ -459,15 +460,38 @@ def test_unsupported_corporate_actions_and_verified_capital_reduction() -> None:
     )
     res_inc = compute_adjusted_and_total_return_series(prices, ca_incomplete)
     assert res_inc.loc[0, "adjustment_status"] == PriceAdjustmentStatus.VALID.value
+    assert int(res_inc.loc[0, "tri_segment_id"]) == 0
     assert (
         res_inc.loc[1, "adjustment_status"]
         == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
     )
     assert bool(res_inc.loc[1, "is_adjustment_valid"]) is False
+    assert int(res_inc.loc[1, "tri_segment_id"]) == -1
     assert pd.isna(res_inc.loc[1, "daily_total_return"])
     assert pd.isna(res_inc.loc[1, "total_return_index"])
-    assert pd.isna(res_inc.loc[2, "total_return_index"])
+    # Segmented contract (EXP002A.1): d2 starts segment 1 at 100.0 without fabricated return
+    assert res_inc.loc[2, "adjustment_status"] == PriceAdjustmentStatus.VALID.value
+    assert bool(res_inc.loc[2, "is_adjustment_valid"]) is True
+    assert int(res_inc.loc[2, "tri_segment_id"]) == 1
+    assert res_inc.loc[2, "total_return_index"] == pytest.approx(100.0)
+    assert pd.isna(res_inc.loc[2, "daily_total_return"])
+    assert pd.isna(res_inc.loc[2, "tr_open_exit"])
+    _, cross_ok, cross_reason = compute_tri_window_return(
+        res_inc.loc[0, "total_return_index"],
+        res_inc.loc[2, "total_return_index"],
+        res_inc.loc[0, "tri_segment_id"],
+        res_inc.loc[2, "tri_segment_id"],
+    )
+    assert cross_ok is False
+    assert cross_reason == "CROSS_SEGMENT_DISCONTINUITY"
     assert res_inc.loc[1, "raw_close"] == pytest.approx(16.65)  # Raw untouched
+
+    # Legacy permanent-invalidation mode remains explicitly opt-in
+    res_legacy = compute_adjusted_and_total_return_series(
+        prices, ca_incomplete, allow_segment_recovery=False
+    )
+    assert pd.isna(res_legacy.loc[2, "total_return_index"])
+    assert not bool(res_legacy.loc[2, "is_adjustment_valid"])
 
     # B. Rights issue -> UNSUPPORTED_CORPORATE_ACTION
     ca_rights = pd.DataFrame(

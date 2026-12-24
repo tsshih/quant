@@ -12,6 +12,7 @@ import pandas as pd
 
 from twquant.data.adjustments import (
     DEFAULT_TRI_BASE,
+    TRI_SEGMENT_SCHEMA_VERSION,
     compute_adjusted_and_total_return_series,
     compute_incremental_adjusted_and_total_return,
 )
@@ -1313,6 +1314,7 @@ class DataSyncPipeline:
             "provider": "twquant_adjustments",
             "dataset": ds_name,
             "source_version": source_version,
+            "tri_schema_version": TRI_SEGMENT_SCHEMA_VERSION,
             "fetched_at": now_dt.isoformat(),
             "base_index": base_index,
             "incremental": incremental,
@@ -1328,6 +1330,7 @@ class DataSyncPipeline:
         # Idempotent atomic full replacement via storage.write(): skips writing only when BOTH
         # content SHA-256 and all dependency version metadata match the latest stored version.
         dep_keys = (
+            "tri_schema_version",
             "daily_prices_version",
             "corporate_actions_version",
             "security_master_version",
@@ -1418,4 +1421,34 @@ def reclassify_dataset_market_eligibility(
     }
     return storage.upsert_incremental(
         ds_name, reclassified, metadata=new_meta, tier=StorageTier.PROCESSED
+    )
+
+
+def migrate_total_return_prices_to_segmented(
+    storage: ParquetDuckDBStorage,
+    calendar: TaiwanTradingCalendar,
+    *,
+    provider: DataProvider | None = None,
+    base_index: float = DEFAULT_TRI_BASE,
+    research_markets: Sequence[str] = DEFAULT_RESEARCH_MARKETS,
+    symbols: Sequence[str] | None = None,
+    require_coverage: bool = True,
+    strict_research_scope: bool = True,
+) -> SyncResult:
+    """Explicit migration/rebuild path upgrading legacy ``total_return_prices`` to segmented TRI.
+
+    Performs an atomic full rebuild (or scoped partial rebuild when ``symbols`` is given)
+    without modifying ``StorageTier.RAW`` or silently reinterpreting legacy tables in place.
+    """
+    from twquant.data.providers import InMemoryDataProvider
+
+    dummy_provider = provider if provider is not None else InMemoryDataProvider({})
+    pipeline = DataSyncPipeline(dummy_provider, storage, calendar)
+    return pipeline.build_total_return_prices(
+        base_index=base_index,
+        incremental=False,
+        symbols=symbols,
+        research_markets=research_markets,
+        require_coverage=require_coverage,
+        strict_research_scope=strict_research_scope,
     )

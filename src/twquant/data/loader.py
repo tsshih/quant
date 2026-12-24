@@ -9,6 +9,7 @@ import pandas as pd
 
 from twquant.data.adjustments import (
     DEFAULT_TRI_BASE,
+    TRI_SEGMENT_SCHEMA_VERSION,
     compute_adjusted_and_total_return_series,
 )
 from twquant.data.calendar import TaiwanTradingCalendar
@@ -442,6 +443,17 @@ class PointInTimeDataLoader:
         if meta.get("corporate_actions_coverage_sha256") != compute_coverage_sha256(cov_records):
             return False
 
+        # Require segmented TRI schema for twquant_adjustments materialized tables (EXP002A.1):
+        # never silently reinterpret legacy unsegmented datasets lacking tri_segment_id.
+        tr_cols = set(
+            self._storage.get_columns(DatasetName.TOTAL_RETURN_PRICES.value, tier=self._tier)
+        )
+        if (
+            "tri_segment_id" not in tr_cols
+            or meta.get("tri_schema_version") != TRI_SEGMENT_SCHEMA_VERSION
+        ):
+            return False
+
         stored_mkts = tuple(str(m).upper() for m in (meta.get("research_markets") or ()))
         if stored_mkts != self._research_markets:
             return False
@@ -536,6 +548,7 @@ class PointInTimeDataLoader:
         )
         cov_sha = compute_coverage_sha256(cov_records)
         cache_key = (
+            TRI_SEGMENT_SCHEMA_VERSION,
             int(cutoff.timestamp() * 1_000_000),
             min_date,
             max_date,

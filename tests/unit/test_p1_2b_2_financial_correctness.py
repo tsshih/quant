@@ -159,32 +159,49 @@ def _independent_decimal_close_and_open_reference(
         by_day_events.setdefault(ev_d, []).append((ev_t, cash, ratio, sup))
 
     # 1. Close-to-close TRI (base 100) via direct investor share-and-cash tracking
+    #    Supports segmented recovery (EXP002A.1) when allow_segment_recovery=True.
     tri_by_date: dict[date, Decimal | None] = {}
+    seg_by_date: dict[date, int] = {}
     prev_close_date: date | None = None
     shares_cc: Decimal | None = None
-    broken_cc = False
+    cur_seg = -1
+    awaiting_restart = False
 
     for d, _o, c, halted in bars:
         if halted or c is None or c <= 0:
             tri_by_date[d] = None
+            seg_by_date[d] = -1
             continue
-        if prev_close_date is None:
+        if prev_close_date is None or awaiting_restart:
+            if prev_close_date is not None and awaiting_restart:
+                # Check whether an unsupported event occurred in (prev_close_date, d]
+                ev_dates_r = sorted(ed for ed in by_day_events if prev_close_date < ed <= d)
+                has_unsup_r = any(
+                    not sup or cash is None or ratio is None
+                    for ed in ev_dates_r
+                    for _, cash, ratio, sup in by_day_events[ed]
+                )
+                if has_unsup_r:
+                    tri_by_date[d] = None
+                    seg_by_date[d] = -1
+                    prev_close_date = d
+                    continue
+            cur_seg += 1
+            awaiting_restart = False
             shares_cc = Decimal("100") / c
             tri_by_date[d] = Decimal("100")
-            prev_close_date = d
-            continue
-        if broken_cc:
-            tri_by_date[d] = None
+            seg_by_date[d] = cur_seg
             prev_close_date = d
             continue
 
         assert shares_cc is not None
         uninvested_cash = Decimal("0")
         ev_dates = sorted(ed for ed in by_day_events if prev_close_date < ed <= d)
+        hit_unsup = False
         for ed in ev_dates:
             day_evs = by_day_events[ed]
             if any(not sup or cash is None or ratio is None for _, cash, ratio, sup in day_evs):
-                broken_cc = True
+                hit_unsup = True
                 break
             # Same-day events share the share count entering ed
             day_cash = sum((cash for _, cash, _, _ in day_evs if cash is not None), Decimal("0"))
@@ -195,14 +212,18 @@ def _independent_decimal_close_and_open_reference(
             uninvested_cash += shares_cc * day_cash
             shares_cc = shares_cc * day_ratio
 
-        if broken_cc:
+        if hit_unsup:
+            awaiting_restart = True
+            shares_cc = None
             tri_by_date[d] = None
+            seg_by_date[d] = -1
             prev_close_date = d
             continue
 
         # Gross reinvestment of accumulated cash at valid close c
         shares_cc = shares_cc + uninvested_cash / c
         tri_by_date[d] = shares_cc * c
+        seg_by_date[d] = cur_seg
         prev_close_date = d
 
     # 2. Open-to-open holding period return over (entry_date, exit_date]
@@ -608,11 +629,31 @@ def test_sequential_events_golden_cases_a_through_i() -> None:
         ]
     )
     res_g = compute_adjusted_and_total_return_series(prices_g, ca_g)
+    assert int(res_g.loc[0, "tri_segment_id"]) == 0
     assert (
-        res_g.loc[1:, "adjustment_status"]
+        res_g.loc[1, "adjustment_status"]
+        == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
+    )
+    assert int(res_g.loc[1, "tri_segment_id"]) == -1
+    assert not bool(res_g.loc[1, "is_adjustment_valid"])
+    assert res_g.loc[2, "adjustment_status"] == PriceAdjustmentStatus.MISSING_PRICE.value
+    assert int(res_g.loc[2, "tri_segment_id"]) == -1
+    assert not bool(res_g.loc[2, "is_adjustment_valid"])
+    # Next trustworthy bar after halt resumes in segment 1 at TRI=100.0 with NaN daily return
+    assert res_g.loc[3, "adjustment_status"] == PriceAdjustmentStatus.VALID.value
+    assert bool(res_g.loc[3, "is_adjustment_valid"]) is True
+    assert int(res_g.loc[3, "tri_segment_id"]) == 1
+    assert float(res_g.loc[3, "total_return_index"]) == pytest.approx(100.0)
+    assert pd.isna(res_g.loc[3, "daily_total_return"])
+    # Legacy permanent invalidation mode remains explicitly available
+    res_g_legacy = compute_adjusted_and_total_return_series(
+        prices_g, ca_g, allow_segment_recovery=False
+    )
+    assert (
+        res_g_legacy.loc[1:, "adjustment_status"]
         == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
     ).all()
-    assert not res_g.loc[1:, "is_adjustment_valid"].any()
+    assert not res_g_legacy.loc[1:, "is_adjustment_valid"].any()
 
     # Case H & I: Late revision of earlier sequential event + missing bars across event dates
     # Verify incremental recomputation == full recomputation bit-for-bit!

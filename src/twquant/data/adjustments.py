@@ -37,6 +37,25 @@ from twquant.data.coverage import CoverageAssessment
 from twquant.domain import DEFAULT_RESEARCH_MARKETS, Currency, ensure_taipei_datetime
 
 DEFAULT_TRI_BASE: float = 100.0
+INVALID_TRI_SEGMENT_ID: int = -1
+TRI_SEGMENT_SCHEMA_VERSION: str = "twquant_tri_v2_segmented"
+
+# Unsupported corporate action types that break legal/economic entity identity continuity
+# and MUST NOT auto-resume into a new segment without explicit verified continuity proof.
+_NON_RECOVERABLE_UNSUPPORTED_EVENT_TYPES: frozenset[str] = frozenset(
+    {CorporateActionEventType.MERGER.value}
+)
+
+
+def _interval_allows_segment_recovery(events: Sequence[Mapping[str, Any]]) -> bool:
+    """Return False if any event breaks entity identity continuity without verification."""
+    for ev in events:
+        ev_type = str(ev.get("event_type") or CorporateActionEventType.OTHER.value)
+        if ev_type in _NON_RECOVERABLE_UNSUPPORTED_EVENT_TYPES:
+            verified = ev.get("identity_continuity_verified")
+            if not (isinstance(verified, bool) and verified):
+                return False
+    return True
 
 
 class PriceAdjustmentStatus(StrEnum):
@@ -61,6 +80,7 @@ class HoldingPeriodReturnStatus(StrEnum):
     UNSUPPORTED_CORPORATE_ACTION = "UNSUPPORTED_CORPORATE_ACTION"
     UNVERIFIED_CORPORATE_ACTIONS = "UNVERIFIED_CORPORATE_ACTIONS"
     INVALID_EVENT = "INVALID_EVENT"
+    CROSS_SEGMENT_DISCONTINUITY = "CROSS_SEGMENT_DISCONTINUITY"
 
 
 @dataclass(frozen=True)
@@ -111,6 +131,7 @@ DERIVED_PRICE_COLUMNS: tuple[str, ...] = (
     "tr_open_exit",
     "tr_close",
     "return_factor",
+    "tri_segment_id",
     "currency",
     "market",
     "research_eligible",
@@ -293,6 +314,7 @@ def _compute_symbol_series(
     base_index: float,
     initial_state: dict[str, Any] | None = None,
     coverage_assessment: CoverageAssessment | None = None,
+    allow_segment_recovery: bool = True,
 ) -> list[dict[str, Any]]:
     """Compute forward split-adjusted prices and forward gross TRI for one symbol."""
     ordered_prices = sym_prices.sort_values("date", kind="mergesort")
@@ -310,13 +332,19 @@ def _compute_symbol_series(
         prev_valid_close: float | None = initial_state["prev_valid_close"]
         cum_share_factor: float = float(initial_state["cum_share_factor"])
         prev_tri: float | None = initial_state["prev_tri"]
-        series_broken_status: str | None = initial_state["series_broken_status"]
+        current_segment_id: int = int(initial_state.get("current_segment_id", -1))
+        awaiting_segment_restart: bool = bool(initial_state.get("awaiting_segment_restart", False))
+        unresolved_broken_status: str | None = initial_state.get(
+            "unresolved_broken_status", initial_state.get("series_broken_status")
+        )
     else:
         prev_valid_date = None
         prev_valid_close = None
         cum_share_factor = 1.0
         prev_tri = None
-        series_broken_status = None
+        current_segment_id = -1
+        awaiting_segment_restart = False
+        unresolved_broken_status = None
 
     has_market = "market" in ordered_prices.columns
     has_elig = "research_eligible" in ordered_prices.columns
@@ -343,11 +371,12 @@ def _compute_symbol_series(
         avail = getattr(row, "available_at", pd.NaT) if has_avail else pd.NaT
 
         # Case 0: Incomplete corporate action coverage across (prev_valid_date, row_date]
-        # (AUDIT-1.2B-FINAL-003: checks non-trading/suspension calendar days inside interval)
+        # Unresolved financial uncertainty MUST NOT automatically resume a segment.
         if coverage_assessment is not None and not coverage_assessment.covers_interval(
             prev_valid_date, row_date
         ):
-            series_broken_status = PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value
+            unresolved_broken_status = PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value
+            awaiting_segment_restart = False
             out_rows.append(
                 {
                     "date": row_date,
@@ -370,6 +399,7 @@ def _compute_symbol_series(
                     "tr_open_exit": float("nan"),
                     "tr_close": float("nan"),
                     "return_factor": float("nan"),
+                    "tri_segment_id": INVALID_TRI_SEGMENT_ID,
                     "currency": ccy,
                     "market": mkt,
                     "research_eligible": elig,
@@ -382,6 +412,7 @@ def _compute_symbol_series(
             if np.isfinite(raw_c) and raw_c > 0.0:
                 prev_valid_date = row_date
                 prev_valid_close = raw_c
+                prev_tri = None
             continue
 
         # Events effective in (prev_valid_date, row_date]
@@ -400,7 +431,7 @@ def _compute_symbol_series(
             status = (
                 PriceAdjustmentStatus.MISSING_EX_DATE_PRICE.value
                 if has_ex_event
-                else (series_broken_status or PriceAdjustmentStatus.MISSING_PRICE.value)
+                else (unresolved_broken_status or PriceAdjustmentStatus.MISSING_PRICE.value)
             )
             ev_ids_str = ",".join(
                 str(e.get("event_id", "")) for e in interval_events if e.get("event_id")
@@ -414,9 +445,11 @@ def _compute_symbol_series(
                     "raw_low": raw_l,
                     "raw_close": raw_c,
                     "share_adj_factor": float("nan") if has_ex_event else 1.0,
-                    "cum_share_factor": cum_share_factor
-                    if series_broken_status is None
-                    else float("nan"),
+                    "cum_share_factor": (
+                        cum_share_factor
+                        if (unresolved_broken_status is None and not awaiting_segment_restart)
+                        else float("nan")
+                    ),
                     "cash_distribution": float("nan") if has_ex_event else 0.0,
                     "adj_open": float("nan"),
                     "adj_high": float("nan"),
@@ -429,6 +462,7 @@ def _compute_symbol_series(
                     "tr_open_exit": float("nan"),
                     "tr_close": float("nan"),
                     "return_factor": float("nan"),
+                    "tri_segment_id": INVALID_TRI_SEGMENT_ID,
                     "currency": ccy,
                     "market": mkt,
                     "research_eligible": elig,
@@ -438,13 +472,53 @@ def _compute_symbol_series(
                     "available_at": avail,
                 }
             )
-            # Notice: prev_valid_date and prev_valid_close are intentionally NOT updated,
-            # so any event in (prev_valid_date, next_valid_date] will still be captured
-            # when trading resumes with a valid price!
+            # Notice: prev_valid_date, prev_valid_close, awaiting_segment_restart are NOT updated,
+            # so pending events in (prev_valid_date, next_valid_date] are captured upon resumption.
             continue
 
-        # Case 2: First valid price bar of the series
-        if prev_valid_close is None:
+        # Case 2: Unresolved financial uncertainty (UNVERIFIED_CORPORATE_ACTIONS or INVALID_EVENT)
+        if unresolved_broken_status is not None:
+            share_f_u, cash_u, _, ev_ids_u = _combine_interval_events(interval_events)
+            out_rows.append(
+                {
+                    "date": row_date,
+                    "symbol": sym,
+                    "raw_open": raw_o,
+                    "raw_high": raw_h,
+                    "raw_low": raw_l,
+                    "raw_close": raw_c,
+                    "share_adj_factor": share_f_u,
+                    "cum_share_factor": float("nan"),
+                    "cash_distribution": cash_u,
+                    "adj_open": float("nan"),
+                    "adj_high": float("nan"),
+                    "adj_low": float("nan"),
+                    "adj_close": float("nan"),
+                    "daily_total_return": float("nan"),
+                    "total_return_index": float("nan"),
+                    "tr_open": float("nan"),
+                    "tr_open_entry": float("nan"),
+                    "tr_open_exit": float("nan"),
+                    "tr_close": float("nan"),
+                    "return_factor": float("nan"),
+                    "tri_segment_id": INVALID_TRI_SEGMENT_ID,
+                    "currency": ccy,
+                    "market": mkt,
+                    "research_eligible": elig,
+                    "adjustment_status": unresolved_broken_status,
+                    "is_adjustment_valid": False,
+                    "applied_event_ids": ",".join(ev_ids_u) if ev_ids_u else None,
+                    "available_at": avail,
+                }
+            )
+            prev_valid_date = row_date
+            prev_valid_close = raw_c
+            prev_tri = None
+            continue
+
+        # Case 3: First valid price bar of the entire series (starts segment 0)
+        if prev_valid_close is None and not awaiting_segment_restart:
+            current_segment_id = 0
             tri_close = float(base_index)
             tri_open = (
                 float(base_index) * (raw_o / raw_c)
@@ -473,6 +547,7 @@ def _compute_symbol_series(
                     "tr_open_exit": tri_open,
                     "tr_close": tri_close,
                     "return_factor": tri_close / raw_c,
+                    "tri_segment_id": current_segment_id,
                     "currency": ccy,
                     "market": mkt,
                     "research_eligible": elig,
@@ -488,15 +563,164 @@ def _compute_symbol_series(
             prev_tri = tri_close
             continue
 
-        # Case 3: Subsequent valid trading day
+        # Evaluate corporate actions in (prev_valid_date, row_date]
         share_factor, cash_dist, ev_status, ev_ids = _combine_interval_events(interval_events)
         ev_ids_str = ",".join(ev_ids) if ev_ids else None
 
-        if ev_status != PriceAdjustmentStatus.VALID.value:
-            # Propagate discontinuity: do NOT compute artificial return across unsupported event
-            series_broken_status = ev_status
+        # Case 4: Recovery into a new verified segment after an unsupported corporate action break
+        if awaiting_segment_restart:
+            if ev_status == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value:
+                # Consecutive unsupported event: if it breaks identity continuity (e.g. unverified
+                # MERGER) or recovery is disabled, escalate to unresolved non-recoverable break.
+                if not (
+                    allow_segment_recovery and _interval_allows_segment_recovery(interval_events)
+                ):
+                    unresolved_broken_status = ev_status
+                    awaiting_segment_restart = False
+                    prev_valid_close = raw_c
+                else:
+                    prev_valid_close = None
+                out_rows.append(
+                    {
+                        "date": row_date,
+                        "symbol": sym,
+                        "raw_open": raw_o,
+                        "raw_high": raw_h,
+                        "raw_low": raw_l,
+                        "raw_close": raw_c,
+                        "share_adj_factor": share_factor,
+                        "cum_share_factor": float("nan"),
+                        "cash_distribution": cash_dist,
+                        "adj_open": float("nan"),
+                        "adj_high": float("nan"),
+                        "adj_low": float("nan"),
+                        "adj_close": float("nan"),
+                        "daily_total_return": float("nan"),
+                        "total_return_index": float("nan"),
+                        "tr_open": float("nan"),
+                        "tr_open_entry": float("nan"),
+                        "tr_open_exit": float("nan"),
+                        "tr_close": float("nan"),
+                        "return_factor": float("nan"),
+                        "tri_segment_id": INVALID_TRI_SEGMENT_ID,
+                        "currency": ccy,
+                        "market": mkt,
+                        "research_eligible": elig,
+                        "adjustment_status": (
+                            PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
+                        ),
+                        "is_adjustment_valid": False,
+                        "applied_event_ids": ev_ids_str,
+                        "available_at": avail,
+                    }
+                )
+                prev_valid_date = row_date
+                prev_tri = None
+                continue
+            if ev_status != PriceAdjustmentStatus.VALID.value:
+                # Invalid financial terms escalate to unresolved uncertainty (no auto-recovery)
+                unresolved_broken_status = ev_status
+                awaiting_segment_restart = False
+                out_rows.append(
+                    {
+                        "date": row_date,
+                        "symbol": sym,
+                        "raw_open": raw_o,
+                        "raw_high": raw_h,
+                        "raw_low": raw_l,
+                        "raw_close": raw_c,
+                        "share_adj_factor": share_factor,
+                        "cum_share_factor": float("nan"),
+                        "cash_distribution": cash_dist,
+                        "adj_open": float("nan"),
+                        "adj_high": float("nan"),
+                        "adj_low": float("nan"),
+                        "adj_close": float("nan"),
+                        "daily_total_return": float("nan"),
+                        "total_return_index": float("nan"),
+                        "tr_open": float("nan"),
+                        "tr_open_entry": float("nan"),
+                        "tr_open_exit": float("nan"),
+                        "tr_close": float("nan"),
+                        "return_factor": float("nan"),
+                        "tri_segment_id": INVALID_TRI_SEGMENT_ID,
+                        "currency": ccy,
+                        "market": mkt,
+                        "research_eligible": elig,
+                        "adjustment_status": ev_status,
+                        "is_adjustment_valid": False,
+                        "applied_event_ids": ev_ids_str,
+                        "available_at": avail,
+                    }
+                )
+                prev_valid_date = row_date
+                prev_valid_close = raw_c
+                prev_tri = None
+                continue
 
-        if series_broken_status is not None:
+            # Start new verified segment with fresh TRI=base_index and NaN daily_total_return
+            # (NEVER fabricate a daily return across the discontinuity or allow prior-segment exit)
+            current_segment_id += 1
+            awaiting_segment_restart = False
+            cum_share_factor = 1.0
+            tri_close = float(base_index)
+            tri_open_entry = (
+                float(base_index) * (raw_o / raw_c)
+                if (np.isfinite(raw_o) and raw_o > 0.0)
+                else float("nan")
+            )
+            out_rows.append(
+                {
+                    "date": row_date,
+                    "symbol": sym,
+                    "raw_open": raw_o,
+                    "raw_high": raw_h,
+                    "raw_low": raw_l,
+                    "raw_close": raw_c,
+                    "share_adj_factor": 1.0,
+                    "cum_share_factor": 1.0,
+                    "cash_distribution": 0.0,
+                    "adj_open": raw_o,
+                    "adj_high": raw_h,
+                    "adj_low": raw_l,
+                    "adj_close": raw_c,
+                    "daily_total_return": float("nan"),
+                    "total_return_index": tri_close,
+                    "tr_open": tri_open_entry,
+                    "tr_open_entry": tri_open_entry,
+                    "tr_open_exit": float("nan"),
+                    "tr_close": tri_close,
+                    "return_factor": tri_close / raw_c,
+                    "tri_segment_id": current_segment_id,
+                    "currency": ccy,
+                    "market": mkt,
+                    "research_eligible": elig,
+                    "adjustment_status": PriceAdjustmentStatus.VALID.value,
+                    "is_adjustment_valid": True,
+                    "applied_event_ids": None,
+                    "available_at": avail,
+                }
+            )
+            prev_valid_date = row_date
+            prev_valid_close = raw_c
+            prev_tri = tri_close
+            continue
+
+        # Case 5: Active segment encounters an unsupported or invalid corporate action
+        if ev_status != PriceAdjustmentStatus.VALID.value:
+            if (
+                ev_status == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
+                and allow_segment_recovery
+                and _interval_allows_segment_recovery(interval_events)
+            ):
+                # Known entity-preserving unsupported corporate action breaks continuity; next
+                # trustworthy bar may initialize a new segment without bridging this break.
+                awaiting_segment_restart = True
+            else:
+                # Invalid financial terms or unverified identity-breaking event (e.g. MERGER
+                # without identity_continuity_verified=True) -> do not auto-resume.
+                unresolved_broken_status = ev_status
+                awaiting_segment_restart = False
             out_rows.append(
                 {
                     "date": row_date,
@@ -519,20 +743,24 @@ def _compute_symbol_series(
                     "tr_open_exit": float("nan"),
                     "tr_close": float("nan"),
                     "return_factor": float("nan"),
+                    "tri_segment_id": INVALID_TRI_SEGMENT_ID,
                     "currency": ccy,
                     "market": mkt,
                     "research_eligible": elig,
-                    "adjustment_status": series_broken_status,
+                    "adjustment_status": ev_status,
                     "is_adjustment_valid": False,
                     "applied_event_ids": ev_ids_str,
                     "available_at": avail,
                 }
             )
             prev_valid_date = row_date
-            prev_valid_close = raw_c
+            prev_valid_close = None if awaiting_segment_restart else raw_c
+            prev_tri = None
+            cum_share_factor = 1.0
             continue
 
-        # Valid supported transition: compute exact forward split-adjusted price and gross TRI
+        # Case 6: Valid supported transition inside current_segment_id
+        assert prev_valid_close is not None
         cum_share_factor = cum_share_factor * share_factor
         gross_ret = compute_single_day_gross_return(
             prev_valid_close,
@@ -582,6 +810,7 @@ def _compute_symbol_series(
                 "tr_open_exit": tri_open_exit,
                 "tr_close": tri_close,
                 "return_factor": tri_close / raw_c,
+                "tri_segment_id": current_segment_id,
                 "currency": ccy,
                 "market": mkt,
                 "research_eligible": elig,
@@ -607,6 +836,7 @@ def compute_adjusted_and_total_return_series(
     research_markets: Sequence[str] = DEFAULT_RESEARCH_MARKETS,
     require_eligibility_metadata: bool = False,
     coverage_assessments: Mapping[str, CoverageAssessment] | None = None,
+    allow_segment_recovery: bool = True,
 ) -> pd.DataFrame:
     """Compute forward split-adjusted prices and forward gross Total Return Index.
 
@@ -683,6 +913,7 @@ def compute_adjusted_and_total_return_series(
                 events_by_sym.get(sym_str, []),
                 base_index=base_index,
                 coverage_assessment=cov_assess,
+                allow_segment_recovery=allow_segment_recovery,
             )
         )
 
@@ -694,6 +925,13 @@ def compute_adjusted_and_total_return_series(
     return out
 
 
+_UNRESOLVED_BROKEN_STATUSES: frozenset[str] = frozenset(
+    {
+        PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value,
+        PriceAdjustmentStatus.INVALID_EVENT.value,
+    }
+)
+
 _BROKEN_STATUSES: frozenset[str] = frozenset(
     {
         PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value,
@@ -701,6 +939,44 @@ _BROKEN_STATUSES: frozenset[str] = frozenset(
         PriceAdjustmentStatus.INVALID_EVENT.value,
     }
 )
+
+
+def compute_tri_window_return(
+    tri_start: float | None,
+    tri_end: float | None,
+    segment_start: int | None,
+    segment_end: int | None,
+) -> tuple[float, bool, str | None]:
+    """Compute a segment-safe interval return ``tri_end / tri_start - 1``.
+
+    Guarantees that TRI levels belonging to different segments (or invalid segment ``-1``)
+    are NEVER divided. Returns ``(net_return, is_valid, invalid_reason)``.
+    """
+    if (
+        segment_start is None
+        or segment_end is None
+        or pd.isna(segment_start)
+        or pd.isna(segment_end)
+    ):
+        return float("nan"), False, "MISSING_SEGMENT_ID"
+    seg_s = int(segment_start)
+    seg_e = int(segment_end)
+    if seg_s < 0 or seg_e < 0:
+        return float("nan"), False, "INVALID_SEGMENT_ENDPOINT"
+    if seg_s != seg_e:
+        return float("nan"), False, HoldingPeriodReturnStatus.CROSS_SEGMENT_DISCONTINUITY.value
+    if (
+        tri_start is None
+        or tri_end is None
+        or pd.isna(tri_start)
+        or pd.isna(tri_end)
+        or not np.isfinite(float(tri_start))
+        or not np.isfinite(float(tri_end))
+        or float(tri_start) <= 0.0
+        or float(tri_end) <= 0.0
+    ):
+        return float("nan"), False, "INVALID_TRI_ENDPOINT"
+    return float(tri_end) / float(tri_start) - 1.0, True, None
 
 
 def _float_equal_nan(a: Any, b: Any, tol: float = 1e-12) -> bool:
@@ -713,6 +989,26 @@ def _float_equal_nan(a: Any, b: Any, tol: float = 1e-12) -> bool:
     return abs(float(a) - float(b)) <= tol
 
 
+def _norm_upper_str(val: Any) -> str | None:
+    if val is None or pd.isna(val):
+        return None
+    return str(val).strip().upper()
+
+
+def _timestamps_equal(a: Any, b: Any) -> bool:
+    a_na = a is None or pd.isna(a)
+    b_na = b is None or pd.isna(b)
+    if a_na and b_na:
+        return True
+    if a_na or b_na:
+        return False
+    ts_a = pd.Timestamp(a)
+    ts_b = pd.Timestamp(b)
+    if ts_a.tzinfo is not None and ts_b.tzinfo is not None:
+        return ts_a.tz_convert("UTC") == ts_b.tz_convert("UTC")
+    return ts_a == ts_b
+
+
 def _find_earliest_dirty_index(
     prev_df: pd.DataFrame,
     full_sym_prices: pd.DataFrame,
@@ -720,6 +1016,7 @@ def _find_earliest_dirty_index(
     coverage_assessment: CoverageAssessment | None,
     *,
     base_index: float = DEFAULT_TRI_BASE,
+    allow_segment_recovery: bool = True,
 ) -> int | None:
     """Detect the earliest row index in ``prev_df`` affected by any input change.
 
@@ -727,23 +1024,31 @@ def _find_earliest_dirty_index(
     - Earlier out-of-order price arrival (before ``prev_df.date[0]``)
     - Missing historical intervals backfilled or removed inside ``prev_df``
     - Historical OHLC price corrections
+    - Historical metadata changes (``market``, ``currency``, ``research_eligible``,
+      ``available_at``) (AUDIT-EXP002A1-004)
     - Corporate action revisions, late-arriving events (including on trailing halted days),
       same-revision provider overrides, or changed event terms on any date within ``prev_df``
     - Corporate action coverage status changes across ``(prev_valid_date, d_cur]``
     - Calculation parameter changes such as ``base_index`` (AUDIT-1.2B-FINAL-006)
+    - Segment recovery policy toggles (``allow_segment_recovery``) and non-recoverable
+      identity-breaking events such as unverified ``MERGER`` (AUDIT-EXP002A1-001 / 003)
 
     Returns ``None`` if ``prev_df`` is 100% consistent with ``full_sym_prices`` and
     ``sym_events`` up through ``prev_df.date[-1]``; otherwise returns the earliest
     affected positional index (``0`` triggers full symbol recomputation).
     """
     ordered_prices = full_sym_prices.sort_values("date", kind="mergesort").reset_index(drop=True)
-    if "tr_open_entry" not in prev_df.columns or "tr_open_exit" not in prev_df.columns:
+    if (
+        "tr_open_entry" not in prev_df.columns
+        or "tr_open_exit" not in prev_df.columns
+        or "tri_segment_id" not in prev_df.columns
+    ):
         return 0
     prev_dates = [_to_date(d) for d in prev_df["date"].tolist()]
     if not prev_dates:
         return 0
 
-    # Check whether base_index changed relative to the first valid bar in prev_df (FINAL-006)
+    # Check whether base_index changed relative to the first bar of any valid segment (FINAL-006)
     if "is_adjustment_valid" in prev_df.columns and "total_return_index" in prev_df.columns:
         valid_prev = prev_df[prev_df["is_adjustment_valid"].astype(bool)]
         if not valid_prev.empty:
@@ -773,8 +1078,17 @@ def _find_earliest_dirty_index(
         if d_raw is not None and not pd.isna(d_raw):
             prepared_events.append((_to_date(d_raw), ev))
 
-    # Walk aligned rows comparing raw OHLC, coverage, and resolved corporate actions
+    has_market_both = "market" in hist_prices.columns and "market" in prev_df.columns
+    has_ccy_both = "currency" in hist_prices.columns and "currency" in prev_df.columns
+    has_elig_both = (
+        "research_eligible" in hist_prices.columns and "research_eligible" in prev_df.columns
+    )
+    has_avail_both = "available_at" in hist_prices.columns and "available_at" in prev_df.columns
+
+    # Walk aligned rows comparing raw OHLC, metadata, coverage, recovery policy, and events
     prev_valid_date: date | None = None
+    expect_awaiting_restart = False
+    expect_unresolved_status: str | None = None
     for i in range(len(prev_df)):
         p_row = hist_prices.iloc[i]
         e_row = prev_df.iloc[i]
@@ -792,18 +1106,48 @@ def _find_earliest_dirty_index(
             ):
                 return i
 
+        # 1b. Check historical metadata reclassification (AUDIT-EXP002A1-004)
+        if has_market_both and _norm_upper_str(p_row.get("market")) != _norm_upper_str(
+            e_row.get("market")
+        ):
+            return i
+        if has_ccy_both and _norm_upper_str(p_row.get("currency")) != _norm_upper_str(
+            e_row.get("currency")
+        ):
+            return i
+        if has_elig_both and bool(p_row.get("research_eligible")) != bool(
+            e_row.get("research_eligible")
+        ):
+            return i
+        if has_avail_both and not _timestamps_equal(
+            p_row.get("available_at"), e_row.get("available_at")
+        ):
+            return i
+
+        e_seg = pd.to_numeric(e_row.get("tri_segment_id"), errors="coerce")
+        e_seg_int = int(e_seg) if pd.notna(e_seg) else INVALID_TRI_SEGMENT_ID
+        e_valid = bool(e_row.get("is_adjustment_valid", False))
+        e_status = str(e_row.get("adjustment_status", ""))
+
+        # 1c. Check recovery policy toggle (AUDIT-EXP002A1-003): True -> False
+        if not allow_segment_recovery and e_seg_int > 0:
+            return i
+
         # 2. Check coverage readiness changes over complete interval (prev_valid_date, d_cur]
+        raw_c = float(p_row["close"]) if not pd.isna(p_row["close"]) else float("nan")
         if coverage_assessment is not None:
             is_covered = coverage_assessment.covers_interval(prev_valid_date, d_cur)
-            was_unverified = (
-                str(e_row.get("adjustment_status", ""))
-                == PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value
-            )
+            was_unverified = e_status == PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value
             if (not is_covered and not was_unverified) or (is_covered and was_unverified):
                 return i
+            if not is_covered:
+                expect_unresolved_status = PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value
+                expect_awaiting_restart = False
+                if np.isfinite(raw_c) and raw_c > 0.0:
+                    prev_valid_date = d_cur
+                continue
 
-        # 3. Check resolved corporate actions for (prev_valid_date, d_cur]
-        raw_c = float(p_row["close"]) if not pd.isna(p_row["close"]) else float("nan")
+        # 3. Check resolved corporate actions and recovery state for (prev_valid_date, d_cur]
         if prev_valid_date is not None:
             interval_events = [
                 ev for ev_d, ev in prepared_events if prev_valid_date < ev_d <= d_cur
@@ -817,17 +1161,57 @@ def _find_earliest_dirty_index(
             if np.isfinite(raw_c) and raw_c > 0.0:
                 sf, cd, ev_st, ev_ids = _combine_interval_events(interval_events)
                 exp_ids = ",".join(ev_ids) if ev_ids else None
-                if stored_ids_norm != exp_ids:
-                    return i
-                if not _float_equal_nan(sf, e_row.get("share_adj_factor")):
-                    return i
-                if not _float_equal_nan(cd, e_row.get("cash_distribution")):
-                    return i
-                if (
-                    ev_st != PriceAdjustmentStatus.VALID.value
-                    and str(e_row.get("adjustment_status", "")) != ev_st
-                ):
-                    return i
+                if expect_unresolved_status is not None:
+                    # Must remain permanently invalid with the expected unresolved status
+                    if e_valid or e_seg_int >= 0 or e_status != expect_unresolved_status:
+                        return i
+                    if stored_ids_norm != exp_ids:
+                        return i
+                elif expect_awaiting_restart:
+                    if ev_st == PriceAdjustmentStatus.VALID.value:
+                        # Toggle False -> True: previously kept broken instead of restarting
+                        if not e_valid or e_seg_int <= 0:
+                            return i
+                        expect_awaiting_restart = False
+                    elif ev_st == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value:
+                        if e_valid or e_seg_int >= 0 or e_status != ev_st:
+                            return i
+                        if stored_ids_norm != exp_ids:
+                            return i
+                        if not (
+                            allow_segment_recovery
+                            and _interval_allows_segment_recovery(interval_events)
+                        ):
+                            expect_unresolved_status = ev_st
+                            expect_awaiting_restart = False
+                    else:
+                        if e_valid or e_seg_int >= 0 or e_status != ev_st:
+                            return i
+                        if stored_ids_norm != exp_ids:
+                            return i
+                        expect_unresolved_status = ev_st
+                        expect_awaiting_restart = False
+                else:
+                    if stored_ids_norm != exp_ids:
+                        return i
+                    if not _float_equal_nan(sf, e_row.get("share_adj_factor")):
+                        return i
+                    if not _float_equal_nan(cd, e_row.get("cash_distribution")):
+                        return i
+                    if ev_st != PriceAdjustmentStatus.VALID.value:
+                        if e_valid or e_seg_int >= 0 or e_status != ev_st:
+                            return i
+                        if (
+                            ev_st == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
+                            and allow_segment_recovery
+                            and _interval_allows_segment_recovery(interval_events)
+                        ):
+                            expect_awaiting_restart = True
+                        else:
+                            expect_unresolved_status = ev_st
+                            expect_awaiting_restart = False
+                    elif e_status in _BROKEN_STATUSES:
+                        return i
             else:
                 # Halted / missing-price bar (AUDIT-1.2B-FINAL-006): check new events on halt days
                 exp_ids = (
@@ -839,12 +1223,12 @@ def _find_earliest_dirty_index(
                 if stored_ids_norm != exp_ids:
                     return i
                 has_ex_event = len(interval_events) > 0
-                was_missing_ex = (
-                    str(e_row.get("adjustment_status", ""))
-                    == PriceAdjustmentStatus.MISSING_EX_DATE_PRICE.value
-                )
+                was_missing_ex = e_status == PriceAdjustmentStatus.MISSING_EX_DATE_PRICE.value
                 if has_ex_event != was_missing_ex:
                     return i
+        elif expect_unresolved_status is not None and (e_valid or e_seg_int >= 0):
+            # Halted bar following an initial uncovered bar MUST remain unresolved
+            return i
 
         if np.isfinite(raw_c) and raw_c > 0.0:
             prev_valid_date = d_cur
@@ -862,6 +1246,7 @@ def compute_incremental_adjusted_and_total_return(
     research_markets: Sequence[str] = DEFAULT_RESEARCH_MARKETS,
     require_eligibility_metadata: bool = False,
     coverage_assessments: Mapping[str, CoverageAssessment] | None = None,
+    allow_segment_recovery: bool = True,
 ) -> pd.DataFrame:
     """Incrementally extend an existing derived series with authoritative invalidation.
 
@@ -881,6 +1266,7 @@ def compute_incremental_adjusted_and_total_return(
             research_markets=research_markets,
             require_eligibility_metadata=require_eligibility_metadata,
             coverage_assessments=coverage_assessments,
+            allow_segment_recovery=allow_segment_recovery,
         )
 
     work_prices = _filter_research_eligible_prices(
@@ -932,14 +1318,23 @@ def compute_incremental_adjusted_and_total_return(
 
         if prev_df is None or prev_df.empty:
             rows = _compute_symbol_series(
-                grp, sym_events, base_index=base_index, coverage_assessment=cov_assess
+                grp,
+                sym_events,
+                base_index=base_index,
+                coverage_assessment=cov_assess,
+                allow_segment_recovery=allow_segment_recovery,
             )
             if rows:
                 frames.append(pd.DataFrame(rows, columns=list(DERIVED_PRICE_COLUMNS)))
             continue
 
         earliest_dirty = _find_earliest_dirty_index(
-            prev_df, grp, sym_events, cov_assess, base_index=base_index
+            prev_df,
+            grp,
+            sym_events,
+            cov_assess,
+            base_index=base_index,
+            allow_segment_recovery=allow_segment_recovery,
         )
 
         # Prefix of prev_df that remains 100% valid
@@ -948,7 +1343,11 @@ def compute_incremental_adjusted_and_total_return(
         # If dirty at index 0 or clean_prefix has no valid bar, full symbol recomputation
         if clean_prefix.empty:
             rows = _compute_symbol_series(
-                grp, sym_events, base_index=base_index, coverage_assessment=cov_assess
+                grp,
+                sym_events,
+                base_index=base_index,
+                coverage_assessment=cov_assess,
+                allow_segment_recovery=allow_segment_recovery,
             )
             if rows:
                 frames.append(pd.DataFrame(rows, columns=list(DERIVED_PRICE_COLUMNS)))
@@ -960,44 +1359,105 @@ def compute_incremental_adjusted_and_total_return(
             frames.append(clean_prefix)
             continue
 
-        # Scan ALL rows of clean_prefix for broken status (fixes AUDIT-1.2B-005 halt bug)
-        broken_rows = clean_prefix[
-            clean_prefix["adjustment_status"].astype(str).isin(_BROKEN_STATUSES)
+        # Reconstruct exact segmented state from clean_prefix for bit-for-bit full parity
+        unresolved_rows = clean_prefix[
+            clean_prefix["adjustment_status"]
+            .astype(str)
+            .isin(_UNRESOLVED_BROKEN_STATUSES if allow_segment_recovery else _BROKEN_STATUSES)
         ]
-        broken_status = (
-            str(broken_rows["adjustment_status"].iloc[0]) if not broken_rows.empty else None
+        unresolved_status = (
+            str(unresolved_rows["adjustment_status"].iloc[0]) if not unresolved_rows.empty else None
         )
+
+        # Preserve non-recoverable identity-breaking events (e.g. unverified MERGER) in prefix
+        if unresolved_status is None and sym_events:
+            applied_in_prefix: set[str] = set()
+            if "applied_event_ids" in clean_prefix.columns:
+                for raw_ids in clean_prefix["applied_event_ids"].dropna().tolist():
+                    for tok in str(raw_ids).split(","):
+                        tok_s = tok.strip()
+                        if tok_s:
+                            applied_in_prefix.add(tok_s)
+            if applied_in_prefix:
+                non_rec_ev = [
+                    ev
+                    for ev in sym_events
+                    if str(ev.get("event_id") or "") in applied_in_prefix
+                    and not _interval_allows_segment_recovery([ev])
+                ]
+                if non_rec_ev:
+                    unresolved_status = PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
+
+        seg_series = pd.to_numeric(clean_prefix["tri_segment_id"], errors="coerce")
+        valid_segs = seg_series[seg_series.notna() & (seg_series >= 0)]
+        current_seg_id = int(valid_segs.max()) if not valid_segs.empty else -1
 
         valid_close_rows = clean_prefix[
             clean_prefix["raw_close"].notna() & (clean_prefix["raw_close"] > 0)
         ]
         if valid_close_rows.empty:
-            init_state = None
+            if unresolved_status is not None:
+                # AUDIT-EXP002A1-002: preserve unresolved status across initial halted rows
+                init_state: dict[str, Any] | None = {
+                    "prev_valid_date": None,
+                    "prev_valid_close": None,
+                    "cum_share_factor": 1.0,
+                    "prev_tri": None,
+                    "current_segment_id": current_seg_id,
+                    "awaiting_segment_restart": False,
+                    "unresolved_broken_status": unresolved_status,
+                }
+            else:
+                init_state = None
         else:
             last_valid = valid_close_rows.iloc[-1]
-            # If series is not broken yet last_valid has NaN TRI, fall back safely to full recompute
-            if broken_status is None and pd.isna(last_valid["total_return_index"]):
+            last_status = str(last_valid.get("adjustment_status", ""))
+            if unresolved_status is not None:
+                init_state = {
+                    "prev_valid_date": _to_date(last_valid["date"]),
+                    "prev_valid_close": float(last_valid["raw_close"]),
+                    "cum_share_factor": 1.0,
+                    "prev_tri": None,
+                    "current_segment_id": current_seg_id,
+                    "awaiting_segment_restart": False,
+                    "unresolved_broken_status": unresolved_status,
+                }
+            elif last_status == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value:
+                init_state = {
+                    "prev_valid_date": _to_date(last_valid["date"]),
+                    "prev_valid_close": None,
+                    "cum_share_factor": 1.0,
+                    "prev_tri": None,
+                    "current_segment_id": current_seg_id,
+                    "awaiting_segment_restart": True,
+                    "unresolved_broken_status": None,
+                }
+            elif pd.isna(last_valid["total_return_index"]):
+                # Unexpected NaN TRI on non-broken bar -> safe full recomputation fallback
                 rows = _compute_symbol_series(
-                    grp, sym_events, base_index=base_index, coverage_assessment=cov_assess
+                    grp,
+                    sym_events,
+                    base_index=base_index,
+                    coverage_assessment=cov_assess,
+                    allow_segment_recovery=allow_segment_recovery,
                 )
                 if rows:
                     frames.append(pd.DataFrame(rows, columns=list(DERIVED_PRICE_COLUMNS)))
                 continue
-            init_state = {
-                "prev_valid_date": _to_date(last_valid["date"]),
-                "prev_valid_close": float(last_valid["raw_close"]),
-                "cum_share_factor": (
-                    float(last_valid["cum_share_factor"])
-                    if pd.notna(last_valid["cum_share_factor"])
-                    else 1.0
-                ),
-                "prev_tri": (
-                    float(last_valid["total_return_index"])
-                    if pd.notna(last_valid["total_return_index"])
-                    else None
-                ),
-                "series_broken_status": broken_status,
-            }
+            else:
+                init_state = {
+                    "prev_valid_date": _to_date(last_valid["date"]),
+                    "prev_valid_close": float(last_valid["raw_close"]),
+                    "cum_share_factor": (
+                        float(last_valid["cum_share_factor"])
+                        if pd.notna(last_valid["cum_share_factor"])
+                        else 1.0
+                    ),
+                    "prev_tri": float(last_valid["total_return_index"]),
+                    "current_segment_id": current_seg_id,
+                    "awaiting_segment_restart": False,
+                    "unresolved_broken_status": None,
+                }
 
         tail_rows = _compute_symbol_series(
             tail_prices,
@@ -1005,6 +1465,7 @@ def compute_incremental_adjusted_and_total_return(
             base_index=base_index,
             initial_state=init_state,
             coverage_assessment=cov_assess,
+            allow_segment_recovery=allow_segment_recovery,
         )
         if tail_rows:
             frames.append(
@@ -1019,6 +1480,8 @@ def compute_incremental_adjusted_and_total_return(
     if not frames:
         return pd.DataFrame(columns=list(DERIVED_PRICE_COLUMNS))
     out = pd.concat(frames, ignore_index=True)
+    if "applied_event_ids" in out.columns:
+        out["applied_event_ids"] = pd.Series(out["applied_event_ids"].tolist(), index=out.index)
     return out.sort_values(by=["date", "symbol"], kind="mergesort").reset_index(drop=True)
 
 

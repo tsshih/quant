@@ -217,6 +217,7 @@ DATASET_SCHEMAS: dict[DatasetName, DatasetSchema] = {
             "adjustment_status",
             "applied_event_ids",
         ),
+        int_columns=("tri_segment_id",),
         float_columns=(
             "raw_open",
             "raw_high",

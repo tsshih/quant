@@ -5,6 +5,8 @@ from __future__ import annotations
 from twquant.data.adjustments import (
     DEFAULT_TRI_BASE,
     DERIVED_PRICE_COLUMNS,
+    INVALID_TRI_SEGMENT_ID,
+    TRI_SEGMENT_SCHEMA_VERSION,
     HoldingPeriodReturnResult,
     HoldingPeriodReturnStatus,
     PriceAdjustmentStatus,
@@ -13,6 +15,7 @@ from twquant.data.adjustments import (
     compute_incremental_adjusted_and_total_return,
     compute_open_to_open_holding_return,
     compute_single_day_gross_return,
+    compute_tri_window_return,
 )
 from twquant.data.calendar import TaiwanTradingCalendar
 from twquant.data.corporate_actions import (
@@ -92,6 +95,7 @@ from twquant.data.sync import (
     SyncResult,
     classify_daily_prices_eligibility,
     compute_required_fetch_start,
+    migrate_total_return_prices_to_segmented,
     reclassify_dataset_market_eligibility,
 )
 from twquant.data.validator import (
@@ -110,8 +114,10 @@ __all__ = [
     "DERIVED_PRICE_COLUMNS",
     "FINMIND_CORPORATE_ACTION_CAPABILITIES",
     "FULL_CORPORATE_ACTION_CAPABILITIES",
+    "INVALID_TRI_SEGMENT_ID",
     "MARKET_CLOSE_TIME",
     "MARKET_OPEN_TIME",
+    "TRI_SEGMENT_SCHEMA_VERSION",
     "CorporateActionEventType",
     "CorporateActionValidationStatus",
     "CoverageAssessment",
@@ -164,6 +170,7 @@ __all__ = [
     "compute_open_to_open_holding_return",
     "compute_required_fetch_start",
     "compute_single_day_gross_return",
+    "compute_tri_window_return",
     "convert_stock_dividend_twd_to_share_ratio",
     "deduplicate_corporate_actions",
     "evaluate_data_sources",
@@ -173,6 +180,7 @@ __all__ = [
     "infer_split_ratio_from_reference_prices",
     "is_event_supported_for_adjustment",
     "merge_date_intervals",
+    "migrate_total_return_prices_to_segmented",
     "normalize_corporate_actions_frame",
     "normalize_dataframe_types",
     "normalize_timestamp_series",

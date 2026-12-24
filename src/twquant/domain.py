@@ -572,6 +572,20 @@ class MarketDataView:
                 "MarketDataView.total_return_prices",
                 strict_require_metadata=self.strict_research_scope,
             )
+            if not tr_raw.empty and "tri_segment_id" in tr_raw.columns:
+                seg_vals = pd.to_numeric(tr_raw["tri_segment_id"], errors="coerce")
+                if "is_adjustment_valid" in tr_raw.columns:
+                    val_mask = tr_raw["is_adjustment_valid"].astype(bool)
+                    if (val_mask & (seg_vals.isna() | (seg_vals < 0))).any():
+                        raise ValueError(
+                            "MarketDataView.total_return_prices has is_adjustment_valid=True "
+                            "with missing or negative tri_segment_id"
+                        )
+                    if ((~val_mask) & seg_vals.notna() & (seg_vals >= 0)).any():
+                        raise ValueError(
+                            "MarketDataView.total_return_prices has is_adjustment_valid=False "
+                            "with non-negative tri_segment_id"
+                        )
             object.__setattr__(self, "total_return_prices", _shallow_cow_handle(tr_raw))
 
         fund_raw = object.__getattribute__(self, "fundamentals")

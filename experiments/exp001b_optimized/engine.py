@@ -385,13 +385,23 @@ def compute_momentum_vectorized(
             if not todo.any():
                 continue
 
-            # Step 6: Endpoint validity & finite positive TRI -> compute MOM_N
+            # Step 6: Endpoint validity, same non-negative segment ID & finite positive TRI
             both_ok = todo & end_valid_mat[ti] & end_valid_mat[si_start]
             bad_ep = todo & (~both_ok)
             if bad_ep.any():
                 reason_3d[f_i, d_pos, bad_ep] = (
                     FactorExclusionReason.INVALID_ADJUSTMENT_STATUS.value
                 )
+            if both_ok.any() and panel.has_tri_segment_id:
+                seg_s = panel.tr_segment_id[si_start]
+                seg_e = panel.tr_segment_id[ti]
+                same_seg = (seg_s >= 0) & (seg_e >= 0) & (seg_s == seg_e)
+                cross_seg = both_ok & (~same_seg)
+                if cross_seg.any():
+                    reason_3d[f_i, d_pos, cross_seg] = (
+                        FactorExclusionReason.CROSS_SEGMENT_DISCONTINUITY.value
+                    )
+                    both_ok = both_ok & same_seg
             if both_ok.any():
                 ts_vals = panel.tr_tri[si_start, both_ok]
                 te_vals = panel.tr_tri[ti, both_ok]
@@ -751,12 +761,21 @@ def compute_forward_returns_vectorized(
             )
             no_bad_ca = (p_bad_ca[ex_t + 1, sy_i] - p_bad_ca[en_t + 1, sy_i]) == 0
 
+            same_seg_ok = (
+                (panel.tr_segment_id[en_t, sy_i] >= 0)
+                & (panel.tr_segment_id[ex_t, sy_i] >= 0)
+                & (panel.tr_segment_id[en_t, sy_i] == panel.tr_segment_id[ex_t, sy_i])
+                if panel.has_tri_segment_id
+                else np.ones(len(ic_pos), dtype=bool)
+            )
+
             # Fast-path 1: Verified vectorized tr_open_exit / tr_open_entry - 1
             fast_valid = (
                 cutoff_ok
                 & no_late
                 & cov_ok
                 & no_bad_ca
+                & same_seg_ok
                 & panel.materialized_tr_globally_compatible
                 & valid_entry_open[en_t, sy_i]
                 & valid_entry_open[ex_t, sy_i]

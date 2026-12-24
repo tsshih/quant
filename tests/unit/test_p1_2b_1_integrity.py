@@ -1018,7 +1018,8 @@ def test_incremental_invalidation_all_mutation_classes() -> None:
     assert float(inc_content.loc[2, "total_return_index"]) == pytest.approx(110.0, abs=1e-12)
     assert float(inc_content.loc[3, "total_return_index"]) == pytest.approx(112.2, abs=1e-12)
 
-    # Scenario D: Broken UNSUPPORTED_CORPORATE_ACTION state persists across a later halt day
+    # Scenario D: Segmented recovery after unsupported event + halt day (EXP002A.1)
+    # and legacy permanent invalidation when allow_segment_recovery=False
     p_broken_1 = _prices_df("2888", [(d0, 11.85), (d1, 11.80), (d2, float("nan"))])
     ca_rights = pd.DataFrame(
         [
@@ -1041,9 +1042,38 @@ def test_incremental_invalidation_all_mutation_classes() -> None:
     full_broken = compute_adjusted_and_total_return_series(p_broken_2, ca_rights)
 
     assert list(inc_broken["adjustment_status"]) == list(full_broken["adjustment_status"])
+    assert list(inc_broken["tri_segment_id"]) == list(full_broken["tri_segment_id"])
+    assert inc_broken.loc[0, "tri_segment_id"] == 0
     assert (
-        inc_broken.loc[1:, "adjustment_status"]
+        inc_broken.loc[1, "adjustment_status"]
+        == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
+    )
+    assert inc_broken.loc[1, "tri_segment_id"] == -1
+    assert inc_broken.loc[2, "adjustment_status"] == PriceAdjustmentStatus.MISSING_PRICE.value
+    assert inc_broken.loc[2, "tri_segment_id"] == -1
+    assert inc_broken.loc[3, "adjustment_status"] == PriceAdjustmentStatus.VALID.value
+    assert inc_broken.loc[3, "tri_segment_id"] == 1
+    assert float(inc_broken.loc[3, "total_return_index"]) == pytest.approx(100.0, abs=1e-12)
+    assert pd.isna(inc_broken.loc[3, "daily_total_return"])
+    assert inc_broken.loc[4, "tri_segment_id"] == 1
+    assert float(inc_broken.loc[4, "total_return_index"]) == pytest.approx(
+        100.0 * (12.30 / 12.10), abs=1e-12
+    )
+
+    # Legacy mode (allow_segment_recovery=False) still persists broken state across halt days
+    prev_legacy = compute_adjusted_and_total_return_series(
+        p_broken_1, ca_rights, allow_segment_recovery=False
+    )
+    inc_legacy = compute_incremental_adjusted_and_total_return(
+        prev_legacy, p_broken_2, ca_rights, allow_segment_recovery=False
+    )
+    full_legacy = compute_adjusted_and_total_return_series(
+        p_broken_2, ca_rights, allow_segment_recovery=False
+    )
+    assert list(inc_legacy["adjustment_status"]) == list(full_legacy["adjustment_status"])
+    assert (
+        inc_legacy.loc[1:, "adjustment_status"]
         == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
     ).all()
-    assert not inc_broken.loc[1:, "is_adjustment_valid"].any()
-    assert inc_broken.loc[1:, "total_return_index"].isna().all()
+    assert not inc_legacy.loc[1:, "is_adjustment_valid"].any()
+    assert inc_legacy.loc[1:, "total_return_index"].isna().all()

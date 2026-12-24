@@ -122,6 +122,8 @@ def _make_synthetic_bundle(
         tr_open_exit=np.full((t_len, s_len), 100.0),
         tr_status=np.full((t_len, s_len), STATUS_VALID, dtype=np.int8),
         tr_is_valid=np.ones((t_len, s_len), dtype=bool),
+        has_tri_segment_id=False,
+        tr_segment_id=np.zeros((t_len, s_len), dtype=np.int32),
         has_ca_coverage_metadata=False,
         ca_coverage_records=(),
         ca_coverage_by_symbol={},

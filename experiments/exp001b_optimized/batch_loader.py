@@ -29,7 +29,11 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from twquant.data.adjustments import PriceAdjustmentStatus
+from twquant.data.adjustments import (
+    INVALID_TRI_SEGMENT_ID,
+    TRI_SEGMENT_SCHEMA_VERSION,
+    PriceAdjustmentStatus,
+)
 from twquant.data.calendar import TaiwanTradingCalendar
 from twquant.data.coverage import (
     FULL_CORPORATE_ACTION_CAPABILITIES,
@@ -127,6 +131,8 @@ class PITPanelBundle:
     tr_open_exit: np.ndarray  # [T, S] float64
     tr_status: np.ndarray  # [T, S] int8 (STATUS_*)
     tr_is_valid: np.ndarray  # [T, S] bool
+    has_tri_segment_id: bool
+    tr_segment_id: np.ndarray  # [T, S] int32 (-1 for invalid/absent, >= 0 for valid segments)
 
     # Per-step corporate action coverage: step_cov_ok[t, s] == covers_interval(days[t-1], days[t])
     has_ca_coverage_metadata: bool
@@ -558,6 +564,8 @@ class BatchPITDataLoader:
         tr_open_exit = np.full((t_count, s_count), np.nan, dtype=np.float64)
         tr_status = np.full((t_count, s_count), STATUS_ABSENT, dtype=np.int8)
         tr_is_valid = np.zeros((t_count, s_count), dtype=bool)
+        tr_segment_id = np.full((t_count, s_count), INVALID_TRI_SEGMENT_ID, dtype=np.int32)
+        has_tri_segment_id = False
         tr_globally_compat = False
 
         if has_tr:
@@ -581,9 +589,15 @@ class BatchPITDataLoader:
             stored_mkts = tuple(
                 sorted({str(m).strip().upper() for m in (tr_meta.get("research_markets") or ())})
             )
+            tr_cols_avail = set(
+                self._storage.get_columns(DatasetName.TOTAL_RETURN_PRICES.value, tier=self._tier)
+            )
+            has_tri_segment_id = "tri_segment_id" in tr_cols_avail
             if str(tr_meta.get("source") or "") == "twquant_adjustments":
                 tr_globally_compat = (
-                    tr_meta.get("daily_prices_version") == dp_ver
+                    has_tri_segment_id
+                    and tr_meta.get("tri_schema_version") == TRI_SEGMENT_SCHEMA_VERSION
+                    and tr_meta.get("daily_prices_version") == dp_ver
                     and tr_meta.get("security_master_version") == sm_ver
                     and tr_meta.get("corporate_actions_version") == ca_ver
                     and tr_meta.get("corporate_actions_coverage_sha256") == cov_sha
@@ -595,9 +609,6 @@ class BatchPITDataLoader:
             if not tr_globally_compat:
                 pit_tr_dirty[:, :] = True
 
-            tr_cols_avail = set(
-                self._storage.get_columns(DatasetName.TOTAL_RETURN_PRICES.value, tier=self._tier)
-            )
             if strict_research_scope and (
                 "research_eligible" not in tr_cols_avail or "market" not in tr_cols_avail
             ):
@@ -612,6 +623,7 @@ class BatchPITDataLoader:
                 "tr_open_entry",
                 "tr_open_exit",
                 "tr_open",
+                "tri_segment_id",
                 "adjustment_status",
                 "is_adjustment_valid",
                 "research_eligible",
@@ -668,6 +680,14 @@ class BatchPITDataLoader:
                         if "is_adjustment_valid" in sub_tr.columns
                         else (tr_status[ti, si] == STATUS_VALID)
                     )
+                    if "tri_segment_id" in sub_tr.columns:
+                        seg_vals = (
+                            pd.to_numeric(sub_tr["tri_segment_id"], errors="coerce")
+                            .fillna(INVALID_TRI_SEGMENT_ID)
+                            .astype(np.int32)
+                            .to_numpy()
+                        )
+                        tr_segment_id[ti, si] = seg_vals
 
         # 7. Record dataset versions & coverage fingerprints for reproducibility metadata
         data_versions: dict[str, dict[str, Any]] = {}
@@ -721,6 +741,8 @@ class BatchPITDataLoader:
             tr_open_exit=tr_open_exit,
             tr_status=tr_status,
             tr_is_valid=tr_is_valid,
+            has_tri_segment_id=has_tri_segment_id,
+            tr_segment_id=tr_segment_id,
             has_ca_coverage_metadata=has_ca_cov_meta,
             ca_coverage_records=ca_cov_tuple,
             ca_coverage_by_symbol=ca_cov_by_sym,

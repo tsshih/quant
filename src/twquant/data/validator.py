@@ -1186,6 +1186,155 @@ class DataValidator:
                     )
                 )
 
+        # Segmented TRI integrity checks (EXP002A.1)
+        if "tri_segment_id" not in df.columns:
+            issues.append(
+                ValidationIssue(
+                    dataset=ds_name,
+                    check="legacy_unsegmented_total_return_prices",
+                    severity=ValidationSeverity.WARNING,
+                    message=(
+                        "total_return_prices lacks 'tri_segment_id' (legacy pre-EXP002A.1 schema; "
+                        "rebuild via DataSyncPipeline.build_total_return_prices(incremental=False))"
+                    ),
+                    affected_rows=len(df),
+                )
+            )
+            return
+
+        seg_num = pd.to_numeric(df["tri_segment_id"], errors="coerce")
+        if "is_adjustment_valid" in df.columns:
+            valid_mask = df["is_adjustment_valid"].astype(bool)
+            bad_valid_seg = valid_mask & (seg_num.isna() | (seg_num < 0))
+            if bad_valid_seg.any():
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="tri_segment_valid_row_invalid_id",
+                        severity=ValidationSeverity.ERROR,
+                        message="Valid TRI rows must have non-negative integer tri_segment_id",
+                        affected_rows=int(bad_valid_seg.sum()),
+                    )
+                )
+            bad_invalid_seg = (~valid_mask) & seg_num.notna() & (seg_num >= 0)
+            if bad_invalid_seg.any():
+                issues.append(
+                    ValidationIssue(
+                        dataset=ds_name,
+                        check="tri_segment_invalid_row_nonnegative_id",
+                        severity=ValidationSeverity.ERROR,
+                        message="Invalid TRI rows must use tri_segment_id = -1",
+                        affected_rows=int(bad_invalid_seg.sum()),
+                    )
+                )
+
+        # Monotonicity, uniqueness, discontinuity isolation, and no fabricated restart return
+        non_monotonic_syms: list[str] = []
+        reconnected_syms: list[str] = []
+        recovered_after_unresolved_syms: list[str] = []
+        fabricated_restart_rows = 0
+        unresolved_statuses = {"UNVERIFIED_CORPORATE_ACTIONS", "INVALID_EVENT"}
+        if "symbol" in df.columns and "date" in df.columns:
+            ordered = df.assign(_seg_num=seg_num).sort_values(["symbol", "date"], kind="mergesort")
+            has_adj_status = "adjustment_status" in ordered.columns
+            has_daily_ret = "daily_total_return" in ordered.columns
+            for sym, grp in ordered.groupby("symbol", sort=False):
+                sym_str = str(sym)
+                last_valid_seg: int | None = None
+                saw_discontinuity_since_valid = False
+                saw_unresolved = False
+                seen_segs: set[int] = set()
+                seg_list = grp["_seg_num"].tolist()
+                status_list = (
+                    grp["adjustment_status"].astype(str).tolist()
+                    if has_adj_status
+                    else [""] * len(seg_list)
+                )
+                ret_list = (
+                    grp["daily_total_return"].tolist() if has_daily_ret else [None] * len(seg_list)
+                )
+                for seg_raw, adj_st, d_ret in zip(seg_list, status_list, ret_list, strict=True):
+                    if pd.notna(seg_raw) and int(seg_raw) >= 0:
+                        sv = int(seg_raw)
+                        if saw_unresolved:
+                            recovered_after_unresolved_syms.append(sym_str)
+                        if (
+                            saw_discontinuity_since_valid
+                            and last_valid_seg is not None
+                            and sv <= last_valid_seg
+                        ):
+                            reconnected_syms.append(sym_str)
+                        if last_valid_seg is not None and sv < last_valid_seg:
+                            non_monotonic_syms.append(sym_str)
+                        if sv not in seen_segs:
+                            seen_segs.add(sv)
+                            if sv > 0 and has_daily_ret and pd.notna(d_ret):
+                                fabricated_restart_rows += 1
+                        last_valid_seg = sv
+                        saw_discontinuity_since_valid = False
+                    elif adj_st == "UNSUPPORTED_CORPORATE_ACTION":
+                        saw_discontinuity_since_valid = True
+                    elif adj_st in unresolved_statuses:
+                        saw_unresolved = True
+                    # MISSING_PRICE / MISSING_EX_DATE_PRICE preserve continuity flags
+        if non_monotonic_syms:
+            uniq_nm = list(dict.fromkeys(non_monotonic_syms))
+            issues.append(
+                ValidationIssue(
+                    dataset=ds_name,
+                    check="tri_segment_non_monotonic",
+                    severity=ValidationSeverity.ERROR,
+                    message=(
+                        "tri_segment_id must be monotonically non-decreasing within each symbol"
+                    ),
+                    affected_rows=len(uniq_nm),
+                    sample_keys=tuple(uniq_nm[:10]),
+                )
+            )
+        if reconnected_syms:
+            uniq_rc = list(dict.fromkeys(reconnected_syms))
+            issues.append(
+                ValidationIssue(
+                    dataset=ds_name,
+                    check="tri_segment_reconnected_across_discontinuity",
+                    severity=ValidationSeverity.ERROR,
+                    message=(
+                        "tri_segment_id must strictly increase after an "
+                        "UNSUPPORTED_CORPORATE_ACTION discontinuity (cannot reconnect segments)"
+                    ),
+                    affected_rows=len(uniq_rc),
+                    sample_keys=tuple(uniq_rc[:10]),
+                )
+            )
+        if recovered_after_unresolved_syms:
+            uniq_ru = list(dict.fromkeys(recovered_after_unresolved_syms))
+            issues.append(
+                ValidationIssue(
+                    dataset=ds_name,
+                    check="tri_segment_recovered_after_unresolved",
+                    severity=ValidationSeverity.ERROR,
+                    message=(
+                        "Valid TRI segment must not follow UNVERIFIED_CORPORATE_ACTIONS or "
+                        "INVALID_EVENT rows"
+                    ),
+                    affected_rows=len(uniq_ru),
+                    sample_keys=tuple(uniq_ru[:10]),
+                )
+            )
+        if fabricated_restart_rows > 0:
+            issues.append(
+                ValidationIssue(
+                    dataset=ds_name,
+                    check="tri_segment_fabricated_restart_return",
+                    severity=ValidationSeverity.ERROR,
+                    message=(
+                        "First observation of a restarted segment (tri_segment_id > 0) must not "
+                        "have a fabricated daily_total_return"
+                    ),
+                    affected_rows=fabricated_restart_rows,
+                )
+            )
+
     @staticmethod
     def _check_fundamentals_pit(
         ds_name: str,

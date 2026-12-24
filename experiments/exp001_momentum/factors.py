@@ -14,7 +14,7 @@ from enum import StrEnum
 import numpy as np
 import pandas as pd
 
-from twquant.data.adjustments import PriceAdjustmentStatus
+from twquant.data.adjustments import PriceAdjustmentStatus, compute_tri_window_return
 from twquant.data.calendar import TaiwanTradingCalendar
 from twquant.data.coverage import (
     FULL_CORPORATE_ACTION_CAPABILITIES,
@@ -42,6 +42,7 @@ class FactorExclusionReason(StrEnum):
     MISSING_INTERNAL_SESSION = "MISSING_INTERNAL_SESSION"
     UNVERIFIED_CORPORATE_ACTIONS = "UNVERIFIED_CORPORATE_ACTIONS"
     UNSUPPORTED_CORPORATE_ACTION = "UNSUPPORTED_CORPORATE_ACTION"
+    CROSS_SEGMENT_DISCONTINUITY = "CROSS_SEGMENT_DISCONTINUITY"
     INVALID_CORPORATE_ACTION = "INVALID_CORPORATE_ACTION"
     INVALID_ADJUSTMENT_STATUS = "INVALID_ADJUSTMENT_STATUS"
     TOTAL_RETURN_DATASET_MISSING = "TOTAL_RETURN_DATASET_MISSING"
@@ -407,18 +408,42 @@ def compute_momentum_from_view(
                 base_row["exclusion_reason"] = FactorExclusionReason.INVALID_ADJUSTMENT_STATUS.value
                 factor_rows.append(base_row)
                 continue
-            tri_start = float(raw_tri_start)
-            tri_end = float(raw_tri_end)
-            if not (
-                np.isfinite(tri_start) and np.isfinite(tri_end) and tri_start > 0 and tri_end > 0
-            ):
-                base_row["exclusion_reason"] = FactorExclusionReason.INVALID_ADJUSTMENT_STATUS.value
-                factor_rows.append(base_row)
-                continue
+            if "tri_segment_id" in start_tr or "tri_segment_id" in end_tr:
+                val_ret, seg_ok, seg_err = compute_tri_window_return(
+                    raw_tri_start,
+                    raw_tri_end,
+                    start_tr.get("tri_segment_id"),
+                    end_tr.get("tri_segment_id"),
+                )
+                if not seg_ok:
+                    base_row["exclusion_reason"] = (
+                        FactorExclusionReason.CROSS_SEGMENT_DISCONTINUITY.value
+                        if seg_err == "CROSS_SEGMENT_DISCONTINUITY"
+                        else FactorExclusionReason.INVALID_ADJUSTMENT_STATUS.value
+                    )
+                    factor_rows.append(base_row)
+                    continue
+                tri_start = float(raw_tri_start)
+                tri_end = float(raw_tri_end)
+            else:
+                tri_start = float(raw_tri_start)
+                tri_end = float(raw_tri_end)
+                if not (
+                    np.isfinite(tri_start)
+                    and np.isfinite(tri_end)
+                    and tri_start > 0
+                    and tri_end > 0
+                ):
+                    base_row["exclusion_reason"] = (
+                        FactorExclusionReason.INVALID_ADJUSTMENT_STATUS.value
+                    )
+                    factor_rows.append(base_row)
+                    continue
+                val_ret = tri_end / tri_start - 1.0
 
             base_row["tri_start"] = tri_start
             base_row["tri_end"] = tri_end
-            base_row["value"] = tri_end / tri_start - 1.0
+            base_row["value"] = val_ret
             base_row["is_valid"] = True
             base_row["exclusion_reason"] = None
             base_row["had_verified_suspension"] = had_verified_susp
