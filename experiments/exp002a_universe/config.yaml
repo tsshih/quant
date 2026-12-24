@@ -1,0 +1,44 @@
+experiment:
+  name: exp002a_universe
+  run_id: pilot_2024_06
+  seed: 42
+
+data:
+  pilot_data_dir: ./data/exp002a_pilot
+  existing_exp001_data_dir: ./data
+  output_base_dir: ./outputs/exp002a_universe
+
+research_horizon:
+  warmup_start: "2017-01-01"
+  warmup_end: "2018-12-31"
+  research_start: "2019-01-01"
+  research_end: "2025-12-31"
+  oos_reserved_start: "2026-01-01"
+
+universe:
+  markets:
+    - TWSE
+    - TPEX
+  security_types:
+    - common_stock
+  universe_size: 200
+  minimum_listing_sessions: 252
+  minimum_raw_close: 10.0
+  minimum_average_turnover: 50000000.0
+  turnover_lookback_sessions: 20
+  ranking_metric: average_turnover
+  ranking_direction: descending
+  refresh_frequency: monthly
+  benchmark: "0050"
+  exclude_suspended_in_window: true
+
+pilot:
+  target_month: "2024-06"
+  calendar_start: "2023-05-01"
+  calendar_end: "2024-07-31"
+  price_lookback_buffer_days: 45
+  include_effective_next_session: true
+  max_http_requests: 80
+  request_interval_seconds: 0.45
+  gzip_raw_snapshots: true
+  include_finmind_info_enrichment: true
