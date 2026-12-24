@@ -24,8 +24,10 @@ from tests.audit.p1_2b.reference_engine import (
     scalar_decimal_reference,
 )
 from twquant.data.adjustments import (
+    HoldingPeriodReturnStatus,
     PriceAdjustmentStatus,
     compute_adjusted_and_total_return_series,
+    compute_tri_window_return,
 )
 from twquant.data.corporate_actions import (
     CorporateActionEventType,
@@ -108,30 +110,56 @@ def _assert_matches_both_references(
     *,
     rtol: float = 1e-12,
     atol: float = 1e-12,
+    allow_segment_recovery: bool = True,
 ) -> None:
-    ref1 = scalar_decimal_reference(ref_bars, ref_events, base_index=Decimal("100"))
-    ref2 = investor_portfolio_reference(ref_bars, ref_events, initial_capital=Decimal("100"))
+    ref1 = scalar_decimal_reference(
+        ref_bars,
+        ref_events,
+        base_index=Decimal("100"),
+        allow_segment_recovery=allow_segment_recovery,
+    )
+    ref2 = investor_portfolio_reference(
+        ref_bars,
+        ref_events,
+        initial_capital=Decimal("100"),
+        allow_segment_recovery=allow_segment_recovery,
+    )
 
     assert len(ref1) == len(ref2) == len(prod_df)
     for idx, (r1, r2) in enumerate(zip(ref1, ref2, strict=True)):
         # Both independent references must agree to extreme precision
         assert r1.valid == r2.valid
+        assert r1.segment_id == r2.segment_id
         if r1.valid:
             assert r1.tri is not None and r2.tri is not None
             assert abs(r1.tri - r2.tri) < Decimal("1e-35")
-            assert r1.daily_return is not None and r2.daily_return is not None
-            assert abs(r1.daily_return - r2.daily_return) < Decimal("1e-35")
+            if r1.daily_return is None:
+                assert r2.daily_return is None
+            else:
+                assert r2.daily_return is not None
+                assert abs(r1.daily_return - r2.daily_return) < Decimal("1e-35")
 
         row = prod_df.iloc[idx]
         assert bool(row["is_adjustment_valid"]) is r1.valid
+        if "tri_segment_id" in prod_df.columns:
+            assert int(row["tri_segment_id"]) == r1.segment_id
         if r1.valid:
-            assert r1.daily_return is not None and r1.tri is not None and r1.adj_close is not None
-            assert np.isclose(
-                float(row["daily_total_return"]), float(r1.daily_return), rtol=rtol, atol=atol
-            ), (
-                f"day {idx} daily_total_return prod={row['daily_total_return']} "
-                f"ref={r1.daily_return}"
-            )
+            assert r1.tri is not None and r1.adj_close is not None
+            if r1.daily_return is None:
+                assert pd.isna(row["daily_total_return"]), (
+                    f"day {idx} restarted segment start must have NaN daily_total_return, "
+                    f"got {row['daily_total_return']}"
+                )
+                assert pd.isna(row["tr_open_exit"]), (
+                    f"day {idx} restarted segment start must have NaN tr_open_exit"
+                )
+            else:
+                assert np.isclose(
+                    float(row["daily_total_return"]), float(r1.daily_return), rtol=rtol, atol=atol
+                ), (
+                    f"day {idx} daily_total_return prod={row['daily_total_return']} "
+                    f"ref={r1.daily_return}"
+                )
             assert np.isclose(
                 float(row["total_return_index"]), float(r1.tri), rtol=rtol, atol=atol
             ), f"day {idx} TRI prod={row['total_return_index']} ref={r1.tri}"
@@ -505,7 +533,19 @@ def test_case_o_unsupported_or_invalid_corporate_actions(
     val_status: str,
     expected_status: str,
 ) -> None:
-    """Case O: Unsupported/invalid actions explicitly flag status and emit NaN returns."""
+    """Case O: Unsupported/invalid actions explicitly flag status and enforce segmented contract.
+
+    Contract (EXP002A.1):
+    - Event day d1 ALWAYS remains invalid (is_adjustment_valid=False, tri_segment_id=-1,
+      TRI=NaN, raw_close immutable).
+    - Known UNSUPPORTED corporate actions (CAPITAL_REDUCTION missing terms, RIGHTS_ISSUE):
+      next trustworthy bar d2 opens a new segment (tri_segment_id=1, TRI=100.0,
+      daily_total_return=NaN, tr_open_exit=NaN), and cross-segment d0->d2 return is blocked.
+    - MERGER without verified corporate identity continuity MUST NOT silently resume as a
+      verified same-entity segment (preserved as audit finding check).
+    - INVALID financial terms (negative cash dividend) NEVER auto-resume (d2 remains
+      INVALID_EVENT, tri_segment_id=-1, TRI=NaN).
+    """
     d0, d1, d2 = date(2024, 8, 14), date(2024, 8, 26), date(2024, 8, 27)
     prices = _make_prices("O", [(d0, 15.0), (d1, 17.0), (d2, 16.5)])
     ca = pd.DataFrame(
@@ -517,15 +557,45 @@ def test_case_o_unsupported_or_invalid_corporate_actions(
         RefPriceBar(d1, Decimal("17"), Decimal("17"), Decimal("17"), Decimal("17")),
         RefPriceBar(d2, Decimal("16.5"), Decimal("16.5"), Decimal("16.5"), Decimal("16.5")),
     ]
+    is_invalid = val_status == CorporateActionValidationStatus.INVALID.value
+    # MERGER breaks corporate entity identity continuity unless explicitly verified ->
+    # do NOT allow silent auto-recovery into a new segment on the same ticker.
+    allow_recovery_ref = ev_type != CorporateActionEventType.MERGER.value
     evs = [
         RefEvent(
-            d1, ev_type, cash_per_old_share=None, shares_after_per_old_share=None, supported=False
+            d1,
+            ev_type,
+            cash_per_old_share=None,
+            shares_after_per_old_share=None,
+            supported=False,
+            is_invalid=is_invalid,
         )
     ]
-    _assert_matches_both_references(prod, bars, evs)
+    _assert_matches_both_references(prod, bars, evs, allow_segment_recovery=allow_recovery_ref)
     assert prod.loc[1, "adjustment_status"] == expected_status
     assert bool(prod.loc[1, "is_adjustment_valid"]) is False
+    assert int(prod.loc[1, "tri_segment_id"]) == -1
     assert prod.loc[1, "raw_close"] == pytest.approx(17.0)
+
+    # Cross-segment return d0 -> d2 MUST ALWAYS be invalid regardless of recovery
+    ret_cross, ok_cross, reason_cross = compute_tri_window_return(
+        prod.loc[0, "total_return_index"],
+        prod.loc[2, "total_return_index"],
+        prod.loc[0, "tri_segment_id"],
+        prod.loc[2, "tri_segment_id"],
+    )
+    assert not ok_cross
+    assert np.isnan(ret_cross)
+    if not is_invalid and allow_recovery_ref:
+        assert reason_cross == HoldingPeriodReturnStatus.CROSS_SEGMENT_DISCONTINUITY.value
+        assert int(prod.loc[2, "tri_segment_id"]) == 1
+        assert float(prod.loc[2, "total_return_index"]) == pytest.approx(100.0, abs=1e-12)
+        assert pd.isna(prod.loc[2, "daily_total_return"])
+        assert pd.isna(prod.loc[2, "tr_open_exit"])
+    else:
+        assert int(prod.loc[2, "tri_segment_id"]) == -1
+        assert bool(prod.loc[2, "is_adjustment_valid"]) is False
+        assert pd.isna(prod.loc[2, "total_return_index"])
 
 
 def test_tr_open_ex_date_open_to_open_return_accuracy() -> None:

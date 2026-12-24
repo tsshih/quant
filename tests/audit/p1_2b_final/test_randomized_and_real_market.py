@@ -19,9 +19,11 @@ from tests.audit.p1_2b_final.independent_ledger import (
     run_open_to_open_ledger,
 )
 from twquant.data.adjustments import (
+    HoldingPeriodReturnStatus,
     PriceAdjustmentStatus,
     compute_adjusted_and_total_return_series,
     compute_open_to_open_holding_return,
+    compute_tri_window_return,
 )
 from twquant.data.calendar import TaiwanTradingCalendar
 from twquant.data.corporate_actions import (
@@ -251,27 +253,35 @@ def test_2500_randomized_scenarios_against_independent_chronological_ledger() ->
         ca_df = pd.DataFrame(ca_rows) if ca_rows else None
 
         prod_tr = compute_adjusted_and_total_return_series(dp_df, ca_df)
-        ref_cc = run_close_to_close_ledger(ledger_bars, ledger_events)
+        ref_cc = run_close_to_close_ledger(ledger_bars, ledger_events, allow_segment_recovery=True)
 
         for row_i, ref_row in enumerate(ref_cc):
             p_row = prod_tr.iloc[row_i]
+            assert int(p_row["tri_segment_id"]) == ref_row.segment_id
             if ref_row.is_valid:
                 assert bool(p_row["is_adjustment_valid"])
-                assert ref_row.tri is not None and ref_row.daily_return is not None
+                assert ref_row.tri is not None
                 ref_tri_f = float(ref_row.tri)
-                ref_ret_f = float(ref_row.daily_return)
                 abs_tri = abs(float(p_row["total_return_index"]) - ref_tri_f)
                 rel_tri = abs_tri / max(abs(ref_tri_f), 1e-12)
-                abs_ret = abs(float(p_row["daily_total_return"]) - ref_ret_f)
                 max_abs_tri = max(max_abs_tri, abs_tri)
                 max_rel_tri = max(max_rel_tri, rel_tri)
-                max_abs_daily_ret = max(max_abs_daily_ret, abs_ret)
                 assert rel_tri < 1e-11
-                assert abs_ret < 1e-11
+                if ref_row.daily_return is None:
+                    # Restarted segment opening bar MUST NOT fabricate daily return or exit index
+                    assert pd.isna(p_row["daily_total_return"])
+                    assert pd.isna(p_row["tr_open_exit"])
+                else:
+                    ref_ret_f = float(ref_row.daily_return)
+                    abs_ret = abs(float(p_row["daily_total_return"]) - ref_ret_f)
+                    max_abs_daily_ret = max(max_abs_daily_ret, abs_ret)
+                    assert abs_ret < 1e-11
                 valid_tri_obs += 1
             else:
                 assert not bool(p_row["is_adjustment_valid"])
+                assert int(p_row["tri_segment_id"]) == -1
                 assert pd.isna(p_row["total_return_index"])
+                assert pd.isna(p_row["daily_total_return"])
                 rejected_tri_obs += 1
 
         # Test random open-to-open pair (entry_idx <= exit_idx)
@@ -299,11 +309,15 @@ def test_2500_randomized_scenarios_against_independent_chronological_ledger() ->
             assert rel_err < 1e-11
             valid_open_direct += 1
 
-            # Also check tr_open_exit / tr_open_entry when d_ent < d_ext and both TRI rows are valid
+            # Also check tr_open_exit / tr_open_entry when d_ent < d_ext and both TRI rows
+            # belong to the SAME valid segment (never divide across distinct segments!)
             if (
                 d_ent < d_ext
                 and bool(prod_tr.iloc[entry_i]["is_adjustment_valid"])
                 and bool(prod_tr.iloc[exit_i]["is_adjustment_valid"])
+                and int(prod_tr.iloc[entry_i]["tri_segment_id"])
+                == int(prod_tr.iloc[exit_i]["tri_segment_id"])
+                >= 0
             ):
                 ratio_gross = float(prod_tr.iloc[exit_i]["tr_open_exit"]) / float(
                     prod_tr.iloc[entry_i]["tr_open_entry"]
@@ -318,10 +332,26 @@ def test_2500_randomized_scenarios_against_independent_chronological_ledger() ->
         else:
             assert not hp_prod.is_valid
             assert np.isnan(hp_prod.net_return)
+            # If both endpoints are valid TRI rows in different segments, compute_tri_window_return
+            # MUST explicitly block cross-segment division with CROSS_SEGMENT_DISCONTINUITY.
+            if (
+                d_ent < d_ext
+                and bool(prod_tr.iloc[entry_i]["is_adjustment_valid"])
+                and bool(prod_tr.iloc[exit_i]["is_adjustment_valid"])
+            ):
+                r_x, ok_x, reason_x = compute_tri_window_return(
+                    prod_tr.iloc[entry_i]["total_return_index"],
+                    prod_tr.iloc[exit_i]["total_return_index"],
+                    prod_tr.iloc[entry_i]["tri_segment_id"],
+                    prod_tr.iloc[exit_i]["tri_segment_id"],
+                )
+                assert not ok_x
+                assert np.isnan(r_x)
+                assert reason_x == HoldingPeriodReturnStatus.CROSS_SEGMENT_DISCONTINUITY.value
             rejected_open_direct += 1
 
     assert valid_tri_obs > 10_000
-    assert rejected_tri_obs > 1_000
+    assert rejected_tri_obs > 800
     assert valid_open_direct > 1_500
     assert rejected_open_direct > 200
     assert total_events > 5_000
@@ -347,6 +377,10 @@ def test_real_nine_symbol_dataset_independent_ledger_reverification() -> None:
     # Verify raw prices untouched across RAW / PROCESSED / total_return_prices
     dp_elig = dp[dp["research_eligible"].astype(bool)].copy()
     assert len(dp_elig) == len(tr)
+
+    # Stored ./data/processed/total_return_prices may be legacy unsegmented (no tri_segment_id)
+    # or segmented (has tri_segment_id); match the stored schema explicitly without guessing.
+    stored_is_segmented = "tri_segment_id" in tr.columns
 
     # Reconstruct every symbol's close-to-close TRI & open-to-open windows via independent ledger
     for sym in sorted(expected_symbols):
@@ -378,10 +412,14 @@ def test_real_nine_symbol_dataset_independent_ledger_reverification() -> None:
             )
             for r in s_ca.itertuples(index=False)
         ]
-        ref_rows = run_close_to_close_ledger(lbars, levs)
+        ref_rows = run_close_to_close_ledger(
+            lbars, levs, allow_segment_recovery=stored_is_segmented
+        )
         assert len(ref_rows) == len(s_tr)
         for i, rr in enumerate(ref_rows):
             pr = s_tr.iloc[i]
+            if stored_is_segmented:
+                assert int(pr["tri_segment_id"]) == rr.segment_id
             if rr.is_valid:
                 assert bool(pr["is_adjustment_valid"])
                 assert rr.tri is not None
@@ -392,15 +430,43 @@ def test_real_nine_symbol_dataset_independent_ledger_reverification() -> None:
                 assert not bool(pr["is_adjustment_valid"])
                 assert pd.isna(pr["total_return_index"])
 
-    # Verify 2888 (rights) & 3481 (cap reduction) windows NEVER silently produce VALID
+    # Verify PIT loader view for 2888 under EXP002A.1 segmented contract:
+    # - 2024-07-11 (rights issue) MUST remain UNSUPPORTED_CORPORATE_ACTION / seg=-1 / TRI=NaN
+    # - 2024-07-12 opens segment 1 (TRI=100.0, daily_total_return=NaN, tr_open_exit=NaN)
+    # - 2024-08-01 is VALID in segment 1, and cross-segment (2024-07-10 -> 2024-08-01) is blocked
     loader = PointInTimeDataLoader(storage, cal, strict_research_scope=True)
     v_2888 = loader.view(_tpe(2024, 8, 1, 18, 0), lookback_days=61)
-    tr_2888 = v_2888.total_return_prices[v_2888.total_return_prices["symbol"] == "2888"]
-    assert not bool(tr_2888.iloc[-1]["is_adjustment_valid"])
-    assert (
-        tr_2888.iloc[-1]["adjustment_status"]
-        == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
+    tr_2888 = (
+        v_2888.total_return_prices[v_2888.total_return_prices["symbol"] == "2888"]
+        .sort_values("date")
+        .reset_index(drop=True)
     )
+    row_pre = tr_2888[tr_2888["date"] == date(2024, 7, 10)].iloc[0]
+    row_brk = tr_2888[tr_2888["date"] == date(2024, 7, 11)].iloc[0]
+    row_rst = tr_2888[tr_2888["date"] == date(2024, 7, 12)].iloc[0]
+    row_end = tr_2888[tr_2888["date"] == date(2024, 8, 1)].iloc[0]
+
+    assert int(row_pre["tri_segment_id"]) == 0 and bool(row_pre["is_adjustment_valid"])
+    assert int(row_brk["tri_segment_id"]) == -1 and not bool(row_brk["is_adjustment_valid"])
+    assert row_brk["adjustment_status"] == PriceAdjustmentStatus.UNSUPPORTED_CORPORATE_ACTION.value
+    assert pd.isna(row_brk["total_return_index"])
+
+    assert int(row_rst["tri_segment_id"]) == 1 and bool(row_rst["is_adjustment_valid"])
+    assert float(row_rst["total_return_index"]) == pytest.approx(100.0, abs=1e-12)
+    assert pd.isna(row_rst["daily_total_return"])
+    assert pd.isna(row_rst["tr_open_exit"])
+
+    assert int(row_end["tri_segment_id"]) == 1 and bool(row_end["is_adjustment_valid"])
+    assert row_end["adjustment_status"] == PriceAdjustmentStatus.VALID.value
+
+    ret_cross, ok_cross, reason_cross = compute_tri_window_return(
+        row_pre["total_return_index"],
+        row_end["total_return_index"],
+        row_pre["tri_segment_id"],
+        row_end["tri_segment_id"],
+    )
+    assert not ok_cross and np.isnan(ret_cross)
+    assert reason_cross == HoldingPeriodReturnStatus.CROSS_SEGMENT_DISCONTINUITY.value
 
     hp_2888 = compute_open_to_open_holding_return(
         dp, ca, symbol="2888", entry_date=date(2024, 7, 10), exit_date=date(2024, 7, 12)

@@ -64,6 +64,7 @@ class LedgerCloseRow:
     tr_open_exit: Decimal | None
     is_valid: bool
     status: str
+    segment_id: int = -1
 
 
 @dataclass(frozen=True)
@@ -145,8 +146,23 @@ def run_close_to_close_ledger(
     events: list[LedgerEvent],
     *,
     initial_capital: Decimal = Decimal("100"),
+    allow_segment_recovery: bool = True,
 ) -> list[LedgerCloseRow]:
-    """Run an independent chronological close-to-close investor ledger."""
+    """Run an independent chronological close-to-close investor ledger.
+
+    Supports both the EXP002A.1 segmented TRI contract (``allow_segment_recovery=True``)
+    and the legacy permanent-invalidation contract (``allow_segment_recovery=False``).
+
+    Under the segmented contract:
+    - Each symbol starts segment ``0`` on its first trustworthy trading bar
+      (``tri=initial_capital``, ``daily_return=0``).
+    - A known ``UNSUPPORTED`` corporate action (other than unverified ``MERGER`` identity breaks
+      when explicitly disallowed by caller) closes the active investor cohort
+      (``is_valid=False, segment_id=-1``). On the next trustworthy bar (valid close, no
+      unsupported/invalid event), a new investor cohort starts ``segment_id += 1`` with
+      ``tri=initial_capital``, ``daily_return=None``, and ``tr_open_exit=None``.
+    - ``INVALID`` financial terms represent unresolved data corruption and NEVER auto-resume.
+    """
     ordered = sorted(bars, key=lambda b: b.trading_date)
     out: list[LedgerCloseRow] = []
 
@@ -154,7 +170,9 @@ def run_close_to_close_ledger(
     prev_valid_date: date | None = None
     prev_wealth: Decimal | None = None
     cum_share = Decimal("1")
-    broken_status: str | None = None
+    current_segment_id = -1
+    awaiting_restart = False
+    unresolved_status: str | None = None
 
     for bar in ordered:
         interval = (
@@ -164,12 +182,14 @@ def run_close_to_close_ledger(
         )
 
         if bar.close_price is None or bar.close_price <= Decimal("0"):
-            st = "MISSING_EX_DATE_PRICE" if interval else (broken_status or "MISSING_PRICE")
+            st = "MISSING_EX_DATE_PRICE" if interval else (unresolved_status or "MISSING_PRICE")
             out.append(
                 LedgerCloseRow(
                     trading_date=bar.trading_date,
                     held_shares=None,
-                    cum_share_factor=cum_share if broken_status is None else None,
+                    cum_share_factor=(
+                        cum_share if (unresolved_status is None and not awaiting_restart) else None
+                    ),
                     adj_close=None,
                     daily_return=None,
                     tri=None,
@@ -177,11 +197,32 @@ def run_close_to_close_ledger(
                     tr_open_exit=None,
                     is_valid=False,
                     status=st,
+                    segment_id=-1,
                 )
             )
             continue
 
-        if shares is None:
+        if unresolved_status is not None:
+            out.append(
+                LedgerCloseRow(
+                    trading_date=bar.trading_date,
+                    held_shares=None,
+                    cum_share_factor=None,
+                    adj_close=None,
+                    daily_return=None,
+                    tri=None,
+                    tr_open_entry=None,
+                    tr_open_exit=None,
+                    is_valid=False,
+                    status=unresolved_status,
+                    segment_id=-1,
+                )
+            )
+            prev_valid_date = bar.trading_date
+            continue
+
+        if shares is None and not awaiting_restart:
+            current_segment_id = 0
             shares = initial_capital / bar.close_price
             prev_wealth = initial_capital
             prev_valid_date = bar.trading_date
@@ -202,34 +243,78 @@ def run_close_to_close_ledger(
                     tr_open_exit=open_idx,
                     is_valid=True,
                     status="VALID",
+                    segment_id=current_segment_id,
                 )
             )
             continue
 
-        if broken_status is not None:
+        if awaiting_restart:
+            # Verify whether the candidate restart bar itself carries any unsupported/invalid event
+            _, _, ev_ok, ev_reason = _apply_chronological_events_to_ledger(Decimal("1"), interval)
+            if not ev_ok:
+                if ev_reason == "INVALID":
+                    unresolved_status = "INVALID"
+                    awaiting_restart = False
+                out.append(
+                    LedgerCloseRow(
+                        trading_date=bar.trading_date,
+                        held_shares=None,
+                        cum_share_factor=None,
+                        adj_close=None,
+                        daily_return=None,
+                        tri=None,
+                        tr_open_entry=None,
+                        tr_open_exit=None,
+                        is_valid=False,
+                        status=ev_reason,
+                        segment_id=-1,
+                    )
+                )
+                prev_valid_date = bar.trading_date
+                shares = None
+                prev_wealth = None
+                continue
+
+            # Start brand-new investor cohort (new segment) at bar close; no prior-day return
+            current_segment_id += 1
+            awaiting_restart = False
+            cum_share = Decimal("1")
+            shares = initial_capital / bar.close_price
+            prev_wealth = initial_capital
+            prev_valid_date = bar.trading_date
+            open_entry_idx = (
+                initial_capital * (bar.open_price / bar.close_price)
+                if (bar.open_price is not None and bar.open_price > Decimal("0"))
+                else None
+            )
             out.append(
                 LedgerCloseRow(
                     trading_date=bar.trading_date,
-                    held_shares=None,
-                    cum_share_factor=None,
-                    adj_close=None,
+                    held_shares=shares,
+                    cum_share_factor=Decimal("1"),
+                    adj_close=bar.close_price,
                     daily_return=None,
-                    tri=None,
-                    tr_open_entry=None,
+                    tri=initial_capital,
+                    tr_open_entry=open_entry_idx,
                     tr_open_exit=None,
-                    is_valid=False,
-                    status=broken_status,
+                    is_valid=True,
+                    status="VALID",
+                    segment_id=current_segment_id,
                 )
             )
-            prev_valid_date = bar.trading_date
             continue
 
+        assert shares is not None
         starting_shares = shares
         post_ev_shares, cash_received, ok, reason = _apply_chronological_events_to_ledger(
             shares, interval
         )
         if not ok:
-            broken_status = reason
+            if reason == "UNSUPPORTED" and allow_segment_recovery:
+                awaiting_restart = True
+            else:
+                unresolved_status = reason
+                awaiting_restart = False
             out.append(
                 LedgerCloseRow(
                     trading_date=bar.trading_date,
@@ -242,9 +327,13 @@ def run_close_to_close_ledger(
                     tr_open_exit=None,
                     is_valid=False,
                     status=reason,
+                    segment_id=-1,
                 )
             )
             prev_valid_date = bar.trading_date
+            shares = None
+            prev_wealth = None
+            cum_share = Decimal("1")
             continue
 
         # Exit value at today's open (before close reinvestment): post_ev_shares * open + cash
@@ -280,6 +369,7 @@ def run_close_to_close_ledger(
                 tr_open_exit=tr_open_exit,
                 is_valid=True,
                 status="VALID",
+                segment_id=current_segment_id,
             )
         )
         prev_wealth = wealth
