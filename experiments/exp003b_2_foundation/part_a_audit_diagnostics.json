@@ -1,0 +1,1008 @@
+{
+  "experiment": "EXP003B.2_PART_A",
+  "manifest_total_attempts": 29,
+  "budget_max": 40,
+  "documents_200_ok": 26,
+  "local_cached_mi_index_files": 2194,
+  "twse_mi_index_pit_checks": {
+    "20190102_1319_in_plastics_03": false,
+    "20190102_1319_absent_auto_12": false,
+    "20190102_2448_delisted_in_opto_26": true,
+    "20190102_2340_in_opto_26": false,
+    "20190102_2888_delisted_in_fin_17": true,
+    "20190102_35_empty": false,
+    "20190102_36_empty": false,
+    "20230630_8454_in_trade_18": false,
+    "20230703_8454_in_digital_36": true,
+    "20230703_8454_absent_trade_18": true,
+    "20251231_2601_in_trade_18_pre2026": false,
+    "20251231_2601_absent_ship_15_pre2026": false
+  },
+  "twse_mi_index_pit_verdict": "RETROSPECTIVELY_REVISED",
+  "tpex_wn1430_pit_checks": {
+    "20190102_4947_delisted_in_semi_24": true,
+    "20190102_5317_delisted_in_comp_28": true,
+    "20190102_6446_pre_transfer_in_bio_22": true,
+    "20190102_6472_pre_transfer_in_bio_22": true,
+    "20190102_8091_pre_reclass_in_comp_28": true,
+    "20251231_8091_post_reclass_in_semi_24": true,
+    "20251231_6187_post_reclass_in_semi_24": true,
+    "20251231_5443_post_reclass_in_semi_24": true,
+    "20230703_8044_in_digital_36": true
+  },
+  "tpex_wn1430_pit_verdict": "PARTIALLY_VERIFIED_PROMISING_PIT",
+  "probe_results": [
+    {
+      "probe_id": "tpex_bulletin_news",
+      "market": "TPEX",
+      "kind": "tpex_news",
+      "query_date": "all",
+      "sector_code": "",
+      "source_url": "https://www.tpex.org.tw/www/zh-tw/bulletin/news?response=json",
+      "description": "TPEx official bulletin news JSON metadata check",
+      "raw_bytes": 10390,
+      "is_json": false,
+      "stat": "NON_JSON_HEAD: '<!DOCTYPE html><html lang=\"zh-Hant-tw\"><head><title>404 - 證券櫃檯買賣中心</title><meta charset=\"utf-8\"><meta name=\"viewport\" co'",
+      "table_title": "",
+      "row_count": 0,
+      "watch_hits": {},
+      "sample_rows": []
+    },
+    {
+      "probe_id": "tpex_se_1080102_22",
+      "market": "TPEX",
+      "kind": "tpex_wn1430_se",
+      "query_date": "108/01/02",
+      "sector_code": "22",
+      "source_url": "https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&o=json&d=108%2F01%2F02&se=22&s=0,asc,0",
+      "description": "2019-01-02 TPEx se=22 生技醫療 (check 6446 藥華藥 on TPEx pre-transfer)",
+      "raw_bytes": 11490,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "上櫃股票每日收盤行情(不含定價)",
+      "row_count": 85,
+      "watch_hits": {
+        "6446": "藥華藥",
+        "6472": "保瑞"
+      },
+      "sample_rows": [
+        [
+          "1565",
+          "精華"
+        ],
+        [
+          "1593",
+          "祺驊"
+        ],
+        [
+          "1752",
+          "南光"
+        ],
+        [
+          "1777",
+          "生泰"
+        ],
+        [
+          "1781",
+          "合世"
+        ]
+      ]
+    },
+    {
+      "probe_id": "tpex_se_1080102_24",
+      "market": "TPEX",
+      "kind": "tpex_wn1430_se",
+      "query_date": "108/01/02",
+      "sector_code": "24",
+      "source_url": "https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&o=json&d=108%2F01%2F02&se=24&s=0,asc,0",
+      "description": "2019-01-02 TPEx se=24 半導體 (check delisted 4947 昂寶-KY)",
+      "raw_bytes": 10272,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "上櫃股票每日收盤行情(不含定價)",
+      "row_count": 76,
+      "watch_hits": {
+        "4947": "昂寶-KY"
+      },
+      "sample_rows": [
+        [
+          "3073",
+          "凱柏實業"
+        ],
+        [
+          "3105",
+          "穩懋"
+        ],
+        [
+          "3122",
+          "笙泉"
+        ],
+        [
+          "3141",
+          "晶宏"
+        ],
+        [
+          "3169",
+          "亞信"
+        ]
+      ]
+    },
+    {
+      "probe_id": "tpex_se_1080102_28",
+      "market": "TPEX",
+      "kind": "tpex_wn1430_se",
+      "query_date": "108/01/02",
+      "sector_code": "28",
+      "source_url": "https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&o=json&d=108%2F01%2F02&se=28&s=0,asc,0",
+      "description": "2019-01-02 TPEx se=28 電子零組件 (check delisted 5317 凱美)",
+      "raw_bytes": 14642,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "上櫃股票每日收盤行情(不含定價)",
+      "row_count": 111,
+      "watch_hits": {
+        "5317": "凱美",
+        "8091": "翔名"
+      },
+      "sample_rows": [
+        [
+          "1333",
+          "恩得利"
+        ],
+        [
+          "1336",
+          "台翰"
+        ],
+        [
+          "1595",
+          "川寶"
+        ],
+        [
+          "1815",
+          "富喬"
+        ],
+        [
+          "3078",
+          "僑威"
+        ]
+      ]
+    },
+    {
+      "probe_id": "tpex_se_1080102_32",
+      "market": "TPEX",
+      "kind": "tpex_wn1430_se",
+      "query_date": "108/01/02",
+      "sector_code": "32",
+      "source_url": "https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&o=json&d=108%2F01%2F02&se=32&s=0,asc,0",
+      "description": "2019-01-02 TPEx se=32 電子商務 (check 8044 網家 pre-2023-07-03)",
+      "raw_bytes": 3822,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "上櫃股票每日收盤行情(不含定價)",
+      "row_count": 26,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "2926",
+          "誠品生活"
+        ],
+        [
+          "3064",
+          "泰偉"
+        ],
+        [
+          "3083",
+          "網龍"
+        ],
+        [
+          "3086",
+          "華義"
+        ],
+        [
+          "3293",
+          "鈊象"
+        ]
+      ]
+    },
+    {
+      "probe_id": "tpex_se_1120630_32",
+      "market": "TPEX",
+      "kind": "tpex_wn1430_se",
+      "query_date": "112/06/30",
+      "sector_code": "32",
+      "source_url": "https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&o=json&d=112%2F06%2F30&se=32&s=0,asc,0",
+      "description": "2023-06-30 TPEx se=32 電子商務 (last session pre-overhaul)",
+      "raw_bytes": 3739,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "上櫃股票每日收盤行情(不含定價)",
+      "row_count": 23,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "2926",
+          "誠品生活"
+        ],
+        [
+          "3064",
+          "泰偉"
+        ],
+        [
+          "3083",
+          "網龍"
+        ],
+        [
+          "3086",
+          "華義"
+        ],
+        [
+          "3293",
+          "鈊象"
+        ]
+      ]
+    },
+    {
+      "probe_id": "tpex_se_1120703_32",
+      "market": "TPEX",
+      "kind": "tpex_wn1430_se",
+      "query_date": "112/07/03",
+      "sector_code": "32",
+      "source_url": "https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&o=json&d=112%2F07%2F03&se=32&s=0,asc,0",
+      "description": "2023-07-03 TPEx se=32 電子商務 (check merged/empty on overhaul day)",
+      "raw_bytes": 3771,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "上櫃股票每日收盤行情(不含定價)",
+      "row_count": 23,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "2926",
+          "誠品生活"
+        ],
+        [
+          "3064",
+          "泰偉"
+        ],
+        [
+          "3083",
+          "網龍"
+        ],
+        [
+          "3086",
+          "華義"
+        ],
+        [
+          "3293",
+          "鈊象"
+        ]
+      ]
+    },
+    {
+      "probe_id": "tpex_se_1120703_36",
+      "market": "TPEX",
+      "kind": "tpex_wn1430_se",
+      "query_date": "112/07/03",
+      "sector_code": "36",
+      "source_url": "https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&o=json&d=112%2F07%2F03&se=36&s=0,asc,0",
+      "description": "2023-07-03 TPEx se=36 數位雲端 (check 8044 網家 on launch day)",
+      "raw_bytes": 2399,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "上櫃股票每日收盤行情(不含定價)",
+      "row_count": 13,
+      "watch_hits": {
+        "8044": "網家"
+      },
+      "sample_rows": [
+        [
+          "2640",
+          "大車隊"
+        ],
+        [
+          "3085",
+          "新零售"
+        ],
+        [
+          "3687",
+          "歐買尬"
+        ],
+        [
+          "5278",
+          "尚凡"
+        ],
+        [
+          "5287",
+          "數字"
+        ]
+      ]
+    },
+    {
+      "probe_id": "tpex_se_1141231_24",
+      "market": "TPEX",
+      "kind": "tpex_wn1430_se",
+      "query_date": "114/12/31",
+      "sector_code": "24",
+      "source_url": "https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&o=json&d=114%2F12%2F31&se=24&s=0,asc,0",
+      "description": "2025-12-31 TPEx se=24 半導體 (check 8091/6187/5443 after 2025-06-02)",
+      "raw_bytes": 15911,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "上櫃股票每日收盤行情(不含定價)",
+      "row_count": 105,
+      "watch_hits": {
+        "5443": "均豪",
+        "6187": "萬潤",
+        "8091": "翔名"
+      },
+      "sample_rows": [
+        [
+          "3105",
+          "穩懋"
+        ],
+        [
+          "3122",
+          "笙泉"
+        ],
+        [
+          "3141",
+          "晶宏"
+        ],
+        [
+          "3169",
+          "亞信"
+        ],
+        [
+          "3178",
+          "公準"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_bwibbu_20190102_26",
+      "market": "TWSE",
+      "kind": "twse_bwibbu_type",
+      "query_date": "20190102",
+      "sector_code": "26",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d?date=20190102&selectType=26&response=json",
+      "description": "2019-01-02 BWIBBU_d selectType=26 光電業 PIT check",
+      "raw_bytes": 4180,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "108年01月02日 個股日本益比、殖利率及股價淨值比",
+      "row_count": 66,
+      "watch_hits": {
+        "2448": "晶電"
+      },
+      "sample_rows": [
+        [
+          "2323",
+          "中環"
+        ],
+        [
+          "2349",
+          "錸德"
+        ],
+        [
+          "2374",
+          "佳能"
+        ],
+        [
+          "2393",
+          "億光"
+        ],
+        [
+          "2406",
+          "國碩"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20190102_03",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20190102",
+      "sector_code": "03",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20190102&type=03&response=json",
+      "description": "2019-01-02 塑膠工業 (expect 1319 present pre-2019-07-01)",
+      "raw_bytes": 4427,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "108年01月02日 每日收盤行情(塑膠工業)",
+      "row_count": 22,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "1301",
+          "台塑"
+        ],
+        [
+          "1303",
+          "南亞"
+        ],
+        [
+          "1304",
+          "台聚"
+        ],
+        [
+          "1305",
+          "華夏"
+        ],
+        [
+          "1307",
+          "三芳"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20190102_12",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20190102",
+      "sector_code": "12",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20190102&type=12&response=json",
+      "description": "2019-01-02 汽車工業 (expect 1319/1536 absent pre-2019-07-01)",
+      "raw_bytes": 5632,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "108年01月02日 每日收盤行情(汽車工業)",
+      "row_count": 30,
+      "watch_hits": {
+        "1319": "東陽",
+        "1536": "和大"
+      },
+      "sample_rows": [
+        [
+          "1319",
+          "東陽"
+        ],
+        [
+          "1338",
+          "廣華-KY"
+        ],
+        [
+          "1339",
+          "昭輝"
+        ],
+        [
+          "1512",
+          "瑞利"
+        ],
+        [
+          "1521",
+          "大億"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20190102_16",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20190102",
+      "sector_code": "16",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20190102&type=16&response=json",
+      "description": "2019-01-02 觀光 (expect old label 觀光事業)",
+      "raw_bytes": 3485,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "108年01月02日 每日收盤行情(觀光餐旅)",
+      "row_count": 16,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "2701",
+          "萬企"
+        ],
+        [
+          "2702",
+          "華園"
+        ],
+        [
+          "2704",
+          "國賓"
+        ],
+        [
+          "2705",
+          "六福"
+        ],
+        [
+          "2706",
+          "第一店"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20190102_17",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20190102",
+      "sector_code": "17",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20190102&type=17&response=json",
+      "description": "2019-01-02 金融保險 (expect delisted 2888 新光金 present)",
+      "raw_bytes": 7631,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "108年01月02日 每日收盤行情(金融保險)",
+      "row_count": 42,
+      "watch_hits": {
+        "2888": "新光金"
+      },
+      "sample_rows": [
+        [
+          "2801",
+          "彰銀"
+        ],
+        [
+          "2809",
+          "京城銀"
+        ],
+        [
+          "2812",
+          "台中銀"
+        ],
+        [
+          "2816",
+          "旺旺保"
+        ],
+        [
+          "2820",
+          "華票"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20190102_26",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20190102",
+      "sector_code": "26",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20190102&type=26&response=json",
+      "description": "2019-01-02 光電業 (expect delisted 2448 晶電 & 2340 光磊 present)",
+      "raw_bytes": 10958,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "108年01月02日 每日收盤行情(光電業)",
+      "row_count": 66,
+      "watch_hits": {
+        "2448": "晶電"
+      },
+      "sample_rows": [
+        [
+          "2323",
+          "中環"
+        ],
+        [
+          "2349",
+          "錸德"
+        ],
+        [
+          "2374",
+          "佳能"
+        ],
+        [
+          "2393",
+          "億光"
+        ],
+        [
+          "2406",
+          "國碩"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20190102_35",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20190102",
+      "sector_code": "35",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20190102&type=35&response=json",
+      "description": "2019-01-02 綠能環保 (expect empty pre-2023-07-03)",
+      "raw_bytes": 2324,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "108年01月02日 每日收盤行情(綠能環保)",
+      "row_count": 8,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "3708",
+          "上緯控股"
+        ],
+        [
+          "6581",
+          "鋼聯"
+        ],
+        [
+          "6641",
+          "基士德-KY"
+        ],
+        [
+          "8341",
+          "日友"
+        ],
+        [
+          "8422",
+          "可寧衛*"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20190102_36",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20190102",
+      "sector_code": "36",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20190102&type=36&response=json",
+      "description": "2019-01-02 數位雲端 (expect empty pre-2023-07-03)",
+      "raw_bytes": 1551,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "108年01月02日 每日收盤行情(數位雲端)",
+      "row_count": 3,
+      "watch_hits": {
+        "8454": "富邦媒"
+      },
+      "sample_rows": [
+        [
+          "3130",
+          "一零四"
+        ],
+        [
+          "6165",
+          "浪凡"
+        ],
+        [
+          "8454",
+          "富邦媒"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20230630_18",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20230630",
+      "sector_code": "18",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20230630&type=18&response=json",
+      "description": "2023-06-30 貿易百貨 (expect 8454 富邦媒 present pre-2023-07-03)",
+      "raw_bytes": 3791,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "112年06月30日 每日收盤行情(貿易百貨)",
+      "row_count": 18,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "2901",
+          "欣欣"
+        ],
+        [
+          "2903",
+          "遠百"
+        ],
+        [
+          "2905",
+          "三商"
+        ],
+        [
+          "2906",
+          "高林"
+        ],
+        [
+          "2908",
+          "特力"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20230630_36",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20230630",
+      "sector_code": "36",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20230630&type=36&response=json",
+      "description": "2023-06-30 數位雲端 (expect empty day before overhaul)",
+      "raw_bytes": 1748,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "112年06月30日 每日收盤行情(數位雲端)",
+      "row_count": 4,
+      "watch_hits": {
+        "8454": "富邦媒"
+      },
+      "sample_rows": [
+        [
+          "3130",
+          "一零四"
+        ],
+        [
+          "6165",
+          "浪凡"
+        ],
+        [
+          "6689",
+          "伊雲谷"
+        ],
+        [
+          "8454",
+          "富邦媒"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20230703_18",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20230703",
+      "sector_code": "18",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20230703&type=18&response=json",
+      "description": "2023-07-03 貿易百貨 (expect 8454 moved out on 2023-07-03)",
+      "raw_bytes": 3824,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "112年07月03日 每日收盤行情(貿易百貨)",
+      "row_count": 18,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "2901",
+          "欣欣"
+        ],
+        [
+          "2903",
+          "遠百"
+        ],
+        [
+          "2905",
+          "三商"
+        ],
+        [
+          "2906",
+          "高林"
+        ],
+        [
+          "2908",
+          "特力"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20230703_35",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20230703",
+      "sector_code": "35",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20230703&type=35&response=json",
+      "description": "2023-07-03 綠能環保 (expect 6806/3708 present on launch day)",
+      "raw_bytes": 2999,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "112年07月03日 每日收盤行情(綠能環保)",
+      "row_count": 12,
+      "watch_hits": {
+        "6806": "森崴能源"
+      },
+      "sample_rows": [
+        [
+          "3708",
+          "上緯控股"
+        ],
+        [
+          "6581",
+          "鋼聯"
+        ],
+        [
+          "6641",
+          "基士德-KY"
+        ],
+        [
+          "6806",
+          "森崴能源"
+        ],
+        [
+          "6869",
+          "雲豹能源"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20230703_36",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20230703",
+      "sector_code": "36",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20230703&type=36&response=json",
+      "description": "2023-07-03 數位雲端 (expect 8454 present on launch day)",
+      "raw_bytes": 1755,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "112年07月03日 每日收盤行情(數位雲端)",
+      "row_count": 4,
+      "watch_hits": {
+        "8454": "富邦媒"
+      },
+      "sample_rows": [
+        [
+          "3130",
+          "一零四"
+        ],
+        [
+          "6165",
+          "浪凡"
+        ],
+        [
+          "6689",
+          "伊雲谷"
+        ],
+        [
+          "8454",
+          "富邦媒"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20251231_15",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20251231",
+      "sector_code": "15",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20251231&type=15&response=json",
+      "description": "2025-12-31 航運業 (expect 2601 益航 absent pre-2026-06-01)",
+      "raw_bytes": 5462,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "114年12月31日 每日收盤行情(航運業)",
+      "row_count": 28,
+      "watch_hits": {
+        "2601": "益航"
+      },
+      "sample_rows": [
+        [
+          "2208",
+          "台船"
+        ],
+        [
+          "2601",
+          "益航"
+        ],
+        [
+          "2603",
+          "長榮"
+        ],
+        [
+          "2605",
+          "新興"
+        ],
+        [
+          "2606",
+          "裕民"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_mi_20251231_18",
+      "market": "TWSE",
+      "kind": "twse_mi_type",
+      "query_date": "20251231",
+      "sector_code": "18",
+      "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20251231&type=18&response=json",
+      "description": "2025-12-31 貿易百貨 (expect 2601 益航 present pre-2026-06-01)",
+      "raw_bytes": 3739,
+      "is_json": true,
+      "stat": "OK",
+      "table_title": "114年12月31日 每日收盤行情(貿易百貨)",
+      "row_count": 18,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          "2901",
+          "欣欣"
+        ],
+        [
+          "2903",
+          "遠百"
+        ],
+        [
+          "2905",
+          "三商"
+        ],
+        [
+          "2906",
+          "高林"
+        ],
+        [
+          "2908",
+          "特力"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_news_industry",
+      "market": "TWSE",
+      "kind": "twse_news",
+      "query_date": "all",
+      "sector_code": "",
+      "source_url": "https://www.twse.com.tw/rwd/zh/news/newsList?response=json&title=%E7%94%A2%E6%A5%AD%E9%A1%9E%E5%88%A5&page=1",
+      "description": "TWSE official news search for 產業類別 announcements",
+      "raw_bytes": 174789,
+      "is_json": true,
+      "stat": "ok",
+      "table_title": "",
+      "row_count": 845,
+      "watch_hits": {},
+      "sample_rows": [
+        [
+          1,
+          "上週外資在集中市場買超704.85億元，買超華南金50.35萬張最多，另賣超台塑化9.57萬張最多",
+          "115年12月28日",
+          "8a8216d6a2736a5201a2bb409f160163",
+          "8a8216d6a2736a5201a2bb40f4ac0165"
+        ],
+        [
+          2,
+          "第23屆「校園證券投資智慧王」全國大專院校知識競賽活動圓滿閉幕，總決賽由國立臺北大學獲得冠軍！",
+          "115年12月24日",
+          "8a8216d6a2736a5201a2a7b1a55a015f",
+          "8a8216d6a2736a5201a2a7b207610161"
+        ],
+        [
+          3,
+          "證交所攜手台經院與資策會推出臺灣創新板(tib-創)半導體、數位雲端、綠能環保及生技醫療產業之洞察報告",
+          "115年12月24日",
+          "8a8216d6a2736a5201a2a7a99b08015b",
+          "8a8216d6a2736a5201a2a7aa2277015d"
+        ],
+        [
+          4,
+          "臺灣證券交易所訂於12月29日召開有價證券上市審議委員會第905次會議，將審議TLC BioSciences Corp.之申請股票第一上市案",
+          "115年12月24日",
+          "8a8216d6a2736a5201a2a79aaa760157",
+          "8a8216d6a2736a5201a2a79afb8c0159"
+        ],
+        [
+          5,
+          "本週發行量加權股價指數跌幅約為1.03%，上市股票總市值達124.76兆元",
+          "115年12月24日",
+          "8a8216d6a2736a5201a2a7683ac90153",
+          "8a8216d6a2736a5201a2a768b4430155"
+        ]
+      ]
+    },
+    {
+      "probe_id": "twse_openapi_t187ap04",
+      "market": "TWSE",
+      "kind": "openapi",
+      "query_date": "latest",
+      "sector_code": "",
+      "source_url": "https://openapi.twse.com.tw/v1/opendata/t187ap04_L",
+      "description": "TWSE OpenAPI t187ap04_L material announcements depth check",
+      "raw_bytes": 8777,
+      "is_json": true,
+      "stat": "",
+      "table_title": "date_range=1151227..1151227",
+      "row_count": 4,
+      "watch_hits": {},
+      "sample_rows": [
+        {
+          "發言日期": "1151227",
+          "公司代號": "6873",
+          "主旨": null
+        },
+        {
+          "發言日期": "1151227",
+          "公司代號": "1522",
+          "主旨": null
+        },
+        {
+          "發言日期": "1151227",
+          "公司代號": "3037",
+          "主旨": null
+        }
+      ]
+    }
+  ],
+  "outputs": {
+    "official_industry_source_inventory_csv": "/home/tsshih/mygits/quant/experiments/exp003b_2_foundation/official_industry_source_inventory.csv",
+    "part_a_audit_diagnostics_json": "/home/tsshih/mygits/quant/experiments/exp003b_2_foundation/part_a_audit_diagnostics.json"
+  }
+}

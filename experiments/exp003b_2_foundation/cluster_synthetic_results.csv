@@ -1,0 +1,9 @@
+case_id,n_stocks,lookback,corr_threshold,n_clusters_found,ari,nmi,detection_delay_days,false_discovery_count,stability_jaccard,future_mutation_invariant,permutation_invariant,passed,notes
+CASE_1_INDEPENDENT_RANDOM,60,60,0.45,0,,,,0,,PASS,PASS,True,0 false clusters on iid Gaussian noise; shrink=False
+CASE_2_THREE_STABLE_GROUPS,60,60,0.45,3,1.0,1.0,,0,1.0,PASS,PASS,True,Recovered 3 groups; persistent Jaccard=1.0000
+CASE_3_EMERGING_GROUP,100,60,0.45,1,,,14.0,0,,PASS,PASS,True,"Onset t=80, first detected t=94, delay=14d, pre-onset FD=0"
+CASE_4_MARKET_WIDE_RALLY,60,60,0.45,0,,,,0,,PASS,PASS,True,Raw corr produced 1 spurious cluster(s); residual corr produced 0
+CASE_5_SINGLE_STOCK_EXTREME_RETURN,60,60,0.45,3,0.9548,0.9554,,0,,PASS,PASS,True,Winsorized residual recovery ARI=0.9548 despite +50%/-45% shocks
+CASE_6_CLUSTER_SPLIT_AND_MERGE,100,60,0.45,1,,,,0,,PASS,PASS,True,"Lineage events observed: ['NEW', 'SPLIT', 'SPLIT', 'MERGE']"
+CASE_7_MISSING_SUSPENSION_TRI_BREAK,60,60,0.45,3,1.0,1.0,,0,,PASS,PASS,True,Excluded halted/broken S0000/S0015=True; n_elig=58; PSD_repaired=True; min_eig=-0.1268
+CASE_8_FUTURE_MUTATION_AND_PERMUTATION,60,60,0.45,3,1.0,1.0,,0,1.0,PASS,PASS,True,End-to-end panel PIT check (returns/masks/universe/TRI/order/lineage): future=PASS; permutation=PASS

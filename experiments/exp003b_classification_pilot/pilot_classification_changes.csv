@@ -1,0 +1,17 @@
+symbol,event_type,from_month,to_month,from_market,to_market,from_name,to_name,from_industry,to_industry,in_stage_a_to_month,stage_a_name_to_month,is_special_5,is_board_transfer_stage_a,is_pre2026_delisted,source_document_id,verification_status
+1319,INITIAL_OBSERVED,,2019-01,,TWSE,,東陽,,汽車工業,True,東陽,False,False,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+1536,INITIAL_OBSERVED,,2019-01,,TWSE,,和大,,汽車工業,True,和大,False,False,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+1795,INITIAL_OBSERVED,,2019-01,,TWSE,,美時,,生技醫療業,True,美時,False,True,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+2340,INITIAL_OBSERVED,,2019-01,,TWSE,,台亞,,半導體業,True,台亞,False,False,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+2432,INITIAL_OBSERVED,,2023-06,,TWSE,,倚天酷碁-創,,電腦及週邊設備業,True,倚天酷碁-創,False,False,True,mops_t21sc03_sii_2023-06_0,RETROSPECTIVELY_REVISED
+2601,INITIAL_OBSERVED,,2019-01,,TWSE,,益航,,航運業,True,益航,False,False,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+3450,INITIAL_OBSERVED,,2019-01,,TWSE,,聯鈞,,半導體業,True,聯鈞,False,False,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+5443,INITIAL_OBSERVED,,2019-01,,TPEX,,均豪,,半導體業,True,均豪,False,False,False,mops_t21sc03_otc_2019-01_0,RETROSPECTIVELY_REVISED
+6187,INITIAL_OBSERVED,,2019-01,,TPEX,,萬潤,,半導體業,True,萬潤,False,False,False,mops_t21sc03_otc_2019-01_0,RETROSPECTIVELY_REVISED
+6446,INITIAL_OBSERVED,,2019-01,,TWSE,,藥華藥,,生技醫療業,True,藥華藥,True,True,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+6472,INITIAL_OBSERVED,,2019-01,,TWSE,,保瑞,,生技醫療業,True,保瑞,False,True,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+8044,INITIAL_OBSERVED,,2019-01,,TPEX,,網家,,數位雲端,True,網家,False,False,False,mops_t21sc03_otc_2019-01_0,RETROSPECTIVELY_REVISED
+8091,INITIAL_OBSERVED,,2019-01,,TPEX,,翔名,,半導體業,True,翔名,False,False,False,mops_t21sc03_otc_2019-01_0,RETROSPECTIVELY_REVISED
+8454,INITIAL_OBSERVED,,2019-01,,TWSE,,富邦媒,,數位雲端,True,富邦媒,False,False,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+9914,INITIAL_OBSERVED,,2019-01,,TWSE,,美利達,,運動休閒,True,美利達,False,False,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED
+9921,INITIAL_OBSERVED,,2019-01,,TWSE,,巨大,,運動休閒,True,巨大,False,False,False,mops_t21sc03_sii_2019-01_0,RETROSPECTIVELY_REVISED

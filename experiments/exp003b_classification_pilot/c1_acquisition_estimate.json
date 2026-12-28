@@ -1,0 +1,149 @@
+{
+  "experiment": "EXP003B.1",
+  "dual_universe_architecture": {
+    "detection_universe": "C1_BROAD_LIQ_10M",
+    "trading_universe": "A_TOP200_STRICT",
+    "market_reference_universe": "B_ELIGIBLE_ORDINARY",
+    "selection_months": 84,
+    "holding_months_range": "2019-01..2025-12",
+    "zero_2026_holdout_verified": true,
+    "a_top200_strict_parity_exact_match": true,
+    "a_top200_strict_rows": 16800
+  },
+  "universe_symbol_counts": {
+    "a_top200_union": 961,
+    "c1_broad_liq_10m_union": 1785,
+    "b_eligible_ordinary_union": 1925,
+    "stage_b_manifest_total_symbols": 963,
+    "overlap_c1_and_stage_b": 961,
+    "stage_b_only_symbols": [
+      "0050",
+      "2887I"
+    ],
+    "incremental_symbols_needed": 824,
+    "incremental_pre2026_delisted_count": 34,
+    "incremental_board_transfer_count": 3
+  },
+  "reusable_existing_coverage": {
+    "official_bulk_requests_reusable": 28,
+    "finmind_market_wide_split_reusable": 1,
+    "existing_stage_b_per_symbol_finmind_requests": 1925,
+    "snapshot_already_completed_finmind_dividend": 14,
+    "snapshot_already_completed_finmind_capred": 13,
+    "snapshot_still_not_fetched_in_existing_stage_b": 1898,
+    "note": "Snapshot read-only from outputs/exp002a_6_stage_b/stage_b_coverage_summary.csv; Session A may have progressed further since snapshot timestamp."
+  },
+  "incremental_requirements": {
+    "additional_symbols": 824,
+    "additional_api_requests_finmind": 1648,
+    "additional_finmind_dividend_requests": 824,
+    "additional_finmind_capred_requests": 824,
+    "additional_official_bulk_requests": 0,
+    "additional_stage_a_price_rows": 1611836,
+    "combined_stage_a_price_rows_c1_plus_stage_b": 3601419
+  },
+  "additional_disk_usage_estimated": {
+    "unit_basis": "SI decimal (MB/GB = 10^6/10^9) and IEC binary (MiB/GiB = 1024^2/1024^3)",
+    "scaling_note": "Raw/gzip/CA-parquet scaled by FinMind request ratio; derived TRI parquet scaled by Stage A price row ratio relative to Stage B manifest benchmark.",
+    "raw_uncompressed_payload": {
+      "bytes": 14388768,
+      "mb_decimal": 14.39,
+      "mib_binary": 13.72,
+      "gb_decimal": 0.0144,
+      "gib_binary": 0.0134
+    },
+    "raw_gzip_disk": {
+      "bytes": 2877754,
+      "mb_decimal": 2.88,
+      "mib_binary": 2.74,
+      "gb_decimal": 0.0029,
+      "gib_binary": 0.0027
+    },
+    "processed_corporate_actions_parquet": {
+      "bytes": 21391485,
+      "mb_decimal": 21.39,
+      "mib_binary": 20.4,
+      "gb_decimal": 0.0214,
+      "gib_binary": 0.0199
+    },
+    "derived_tri_parquet": {
+      "bytes": 154736256,
+      "mb_decimal": 154.74,
+      "mib_binary": 147.57,
+      "gb_decimal": 0.1547,
+      "gib_binary": 0.1441
+    },
+    "total_additional_disk_est": {
+      "bytes": 179005495,
+      "mb_decimal": 179.01,
+      "mib_binary": 170.71,
+      "gb_decimal": 0.179,
+      "gib_binary": 0.1667
+    }
+  },
+  "additional_runtime_estimated": {
+    "finmind_anonymous_300_req_per_hr": {
+      "min_interval_seconds": 12.0,
+      "minutes": 329.6,
+      "hours": 5.49
+    },
+    "finmind_free_token_600_req_per_hr": {
+      "min_interval_seconds": 6.0,
+      "minutes": 164.8,
+      "hours": 2.75
+    },
+    "note": "Estimate covers incremental requests ONLY (does NOT include Session A's remaining existing Stage B queue or network retries)."
+  },
+  "settlement_dependency_check_under_c1": [
+    {
+      "settlement_symbol": "2883B",
+      "start_date": "2021-12-30",
+      "end_date": "2025-12-31",
+      "stage_a_price_rows": 971,
+      "parent_c1_activity": {
+        "2823": {
+          "c1_active_months": 36,
+          "c1_first_month": "2018-12",
+          "c1_last_month": "2021-11",
+          "a_last_month": "2021-08"
+        }
+      },
+      "notes": "KGI/CDF Series B preferred share for 2823 -> 0.80*2883 + 0.73*2883B + NT$11.50 merger (last selected 2021-09, 55 sessions before halt)."
+    },
+    {
+      "settlement_symbol": "3716",
+      "start_date": "2024-09-02",
+      "end_date": "2025-12-31",
+      "stage_a_price_rows": 325,
+      "parent_c1_activity": {
+        "1701": {
+          "c1_active_months": 49,
+          "c1_first_month": "2018-12",
+          "c1_last_month": "2024-07",
+          "a_last_month": "2023-01"
+        }
+      },
+      "notes": "CCPC Holding (中化控股) successor to 1701 (last selected 2023-02, 360 sessions before halt)."
+    },
+    {
+      "settlement_symbol": "3717",
+      "start_date": "2025-08-15",
+      "end_date": "2025-12-31",
+      "stage_a_price_rows": 94,
+      "parent_c1_activity": {
+        "6288": {
+          "c1_active_months": 68,
+          "c1_first_month": "2019-05",
+          "c1_last_month": "2025-07",
+          "a_last_month": "2023-04"
+        }
+      },
+      "notes": "EOI Holding (聯嘉投控) successor to 6288 (last selected 2023-05, 529 sessions before halt)."
+    }
+  ],
+  "outputs": {
+    "c1_historical_union_csv": "/home/tsshih/mygits/quant/experiments/exp003b_classification_pilot/c1_historical_union.csv",
+    "c1_incremental_stage_b_symbols_csv": "/home/tsshih/mygits/quant/experiments/exp003b_classification_pilot/c1_incremental_stage_b_symbols.csv",
+    "c1_acquisition_estimate_json": "/home/tsshih/mygits/quant/experiments/exp003b_classification_pilot/c1_acquisition_estimate.json"
+  }
+}

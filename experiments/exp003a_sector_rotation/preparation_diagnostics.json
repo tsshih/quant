@@ -1,0 +1,447 @@
+{
+  "experiment": "EXP003A",
+  "classification_pit_status": "NON_PIT_SNAPSHOT_PROXY_FOR_STRUCTURAL_DIAGNOSTICS_ONLY",
+  "date_bounds": {
+    "daily_prices_min": "2017-01-03",
+    "daily_prices_max": "2025-12-31",
+    "trading_calendar_sessions": 2194,
+    "selection_months_count": 84,
+    "selection_month_min": "2018-12",
+    "selection_month_max": "2025-11",
+    "max_selection_date": "2025-11-28",
+    "zero_2026_holdout_verified": true
+  },
+  "security_master_masking": {
+    "original_rows": 2914,
+    "excluded_post_cutoff_listing_rows": 118,
+    "masked_post_cutoff_delisting_rows": 6,
+    "retained_rows": 2796
+  },
+  "top200_parity_check": {
+    "got_rows": 16800,
+    "ref_rows": 16800,
+    "got_unique_pairs": 16800,
+    "ref_unique_pairs": 16800,
+    "only_in_sliced_count": 0,
+    "only_in_ref_count": 0,
+    "only_in_sliced_sample": [],
+    "only_in_ref_sample": [],
+    "exact_match": true
+  },
+  "base_universe_validation": {
+    "selection_dates": 84,
+    "provisional_months": 66
+  },
+  "board_transfers": {
+    "symbols_in_both_twse_and_tpex_2017_2025": 19,
+    "symbols": [
+      "1597",
+      "1752",
+      "1795",
+      "2233",
+      "3092",
+      "3563",
+      "3652",
+      "4736",
+      "4739",
+      "5284",
+      "5306",
+      "6024",
+      "6426",
+      "6438",
+      "6446",
+      "6472",
+      "6589",
+      "8462",
+      "8476"
+    ],
+    "unknown_industry_stock_months_u_a": 124,
+    "unknown_industry_symbols_u_a": 11,
+    "unknown_industry_stock_months_u_c1": 420,
+    "unknown_industry_stock_months_u_b": 551,
+    "unknown_industry_symbols_u_b": 16
+  },
+  "common_stock_renames_2017_2025": {
+    "count": 64,
+    "examples": [
+      {
+        "symbol": "2718",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "晶悅"
+          },
+          {
+            "first_seen": "2024-12-20",
+            "name": "全心投控"
+          }
+        ]
+      },
+      {
+        "symbol": "2724",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "富驛-KY"
+          },
+          {
+            "first_seen": "2024-01-29",
+            "name": "藝舍-KY"
+          }
+        ]
+      },
+      {
+        "symbol": "2736",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "高野"
+          },
+          {
+            "first_seen": "2021-12-20",
+            "name": "富野"
+          }
+        ]
+      },
+      {
+        "symbol": "2924",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "東凌-KY"
+          },
+          {
+            "first_seen": "2023-01-16",
+            "name": "宏太-KY"
+          }
+        ]
+      },
+      {
+        "symbol": "3073",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "普格"
+          },
+          {
+            "first_seen": "2017-09-19",
+            "name": "凱柏實業"
+          },
+          {
+            "first_seen": "2021-02-19",
+            "name": "天方能源"
+          }
+        ]
+      },
+      {
+        "symbol": "3085",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "久大"
+          },
+          {
+            "first_seen": "2017-06-20",
+            "name": "新零售"
+          }
+        ]
+      },
+      {
+        "symbol": "3089",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "遠昇"
+          },
+          {
+            "first_seen": "2018-09-17",
+            "name": "元炬"
+          },
+          {
+            "first_seen": "2021-09-22",
+            "name": "億杰"
+          }
+        ]
+      },
+      {
+        "symbol": "3093",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "港建"
+          },
+          {
+            "first_seen": "2022-12-12",
+            "name": "港建*"
+          }
+        ]
+      },
+      {
+        "symbol": "3115",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "寶島極"
+          },
+          {
+            "first_seen": "2022-07-25",
+            "name": "富榮綱"
+          }
+        ]
+      },
+      {
+        "symbol": "3171",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "新洲"
+          },
+          {
+            "first_seen": "2024-10-07",
+            "name": "炎洲流通"
+          }
+        ]
+      },
+      {
+        "symbol": "3191",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "和進"
+          },
+          {
+            "first_seen": "2024-02-21",
+            "name": "雲科"
+          },
+          {
+            "first_seen": "2024-05-03",
+            "name": "雲嘉南"
+          }
+        ]
+      },
+      {
+        "symbol": "3219",
+        "changes": [
+          {
+            "first_seen": "2017-01-03",
+            "name": "倚強"
+          },
+          {
+            "first_seen": "2019-09-23",
+            "name": "倚強股份"
+          },
+          {
+            "first_seen": "2021-06-21",
+            "name": "倚強科"
+          }
+        ]
+      }
+    ]
+  },
+  "delisted_pre2026_diagnostics": {
+    "twse_suspend_listing_pre2026_rows": 233,
+    "twse_suspend_listing_pre2026_unique_symbols": 233,
+    "twse_suspend_listing_unknown_industry_rows": 107,
+    "twse_suspend_listing_mapped_industry_rows": 126,
+    "missing_sm_total_symbols": 32,
+    "missing_sm_non_common_excluded": [
+      "00769B",
+      "00797B"
+    ],
+    "missing_sm_tpex_common_symbols": 30,
+    "tpex_sm_terminated_before_2025_11_symbols": 31,
+    "all_pre2026_delisted_common_symbols": 295,
+    "last_calendar_date": "2025-12-31"
+  },
+  "non_pit_2023_07_03_backfill_stock_months": {
+    "居家生活": {
+      "A_TOP200_STRICT": 30,
+      "B_ELIGIBLE_ORDINARY": 1272,
+      "C1_BROAD_LIQ_10M": 386,
+      "C2_BROAD_LIQ_20M": 219,
+      "C3_BROAD_LIQ_50M_UNCAPPED": 128
+    },
+    "數位雲端": {
+      "A_TOP200_STRICT": 50,
+      "B_ELIGIBLE_ORDINARY": 678,
+      "C1_BROAD_LIQ_10M": 300,
+      "C2_BROAD_LIQ_20M": 215,
+      "C3_BROAD_LIQ_50M_UNCAPPED": 137
+    },
+    "綠能環保": {
+      "A_TOP200_STRICT": 29,
+      "B_ELIGIBLE_ORDINARY": 929,
+      "C1_BROAD_LIQ_10M": 374,
+      "C2_BROAD_LIQ_20M": 282,
+      "C3_BROAD_LIQ_50M_UNCAPPED": 160
+    },
+    "觀光餐旅": {
+      "A_TOP200_STRICT": 77,
+      "B_ELIGIBLE_ORDINARY": 1934,
+      "C1_BROAD_LIQ_10M": 639,
+      "C2_BROAD_LIQ_20M": 439,
+      "C3_BROAD_LIQ_50M_UNCAPPED": 281
+    },
+    "運動休閒": {
+      "A_TOP200_STRICT": 186,
+      "B_ELIGIBLE_ORDINARY": 1080,
+      "C1_BROAD_LIQ_10M": 726,
+      "C2_BROAD_LIQ_20M": 624,
+      "C3_BROAD_LIQ_50M_UNCAPPED": 487
+    }
+  },
+  "early_capture_top200_new_entrants": {
+    "A_TOP200_STRICT": {
+      "total_new_entrants": 3302.0,
+      "lag_1m_eligible": 3302.0,
+      "lag_1m_captured": 0.0,
+      "lag_1m_pct": 0.0,
+      "lag_3m_eligible": 3253.0,
+      "lag_3m_captured": 956.0,
+      "lag_3m_pct": 29.39,
+      "lag_6m_eligible": 3151.0,
+      "lag_6m_captured": 949.0,
+      "lag_6m_pct": 30.12
+    },
+    "B_ELIGIBLE_ORDINARY": {
+      "total_new_entrants": 3302.0,
+      "lag_1m_eligible": 3302.0,
+      "lag_1m_captured": 3243.0,
+      "lag_1m_pct": 98.21,
+      "lag_3m_eligible": 3253.0,
+      "lag_3m_captured": 3204.0,
+      "lag_3m_pct": 98.49,
+      "lag_6m_eligible": 3151.0,
+      "lag_6m_captured": 3084.0,
+      "lag_6m_pct": 97.87
+    },
+    "C1_BROAD_LIQ_10M": {
+      "total_new_entrants": 3302.0,
+      "lag_1m_eligible": 3302.0,
+      "lag_1m_captured": 3185.0,
+      "lag_1m_pct": 96.46,
+      "lag_3m_eligible": 3253.0,
+      "lag_3m_captured": 2996.0,
+      "lag_3m_pct": 92.1,
+      "lag_6m_eligible": 3151.0,
+      "lag_6m_captured": 2764.0,
+      "lag_6m_pct": 87.72
+    },
+    "C2_BROAD_LIQ_20M": {
+      "total_new_entrants": 3302.0,
+      "lag_1m_eligible": 3302.0,
+      "lag_1m_captured": 3138.0,
+      "lag_1m_pct": 95.03,
+      "lag_3m_eligible": 3253.0,
+      "lag_3m_captured": 2871.0,
+      "lag_3m_pct": 88.26,
+      "lag_6m_eligible": 3151.0,
+      "lag_6m_captured": 2578.0,
+      "lag_6m_pct": 81.82
+    },
+    "C3_BROAD_LIQ_50M_UNCAPPED": {
+      "total_new_entrants": 3302.0,
+      "lag_1m_eligible": 3302.0,
+      "lag_1m_captured": 2890.0,
+      "lag_1m_pct": 87.52,
+      "lag_3m_eligible": 3253.0,
+      "lag_3m_captured": 2538.0,
+      "lag_3m_pct": 78.02,
+      "lag_6m_eligible": 3151.0,
+      "lag_6m_captured": 2212.0,
+      "lag_6m_pct": 70.2
+    }
+  },
+  "c3_minus_c2_stock_months_due_to_no_trade_filter": 0,
+  "mega_cap_dominated_industries_u_c1": [
+    {
+      "group_name": "玻璃陶瓷",
+      "top1_turnover_share_median_u_c1": 0.8272,
+      "top1_symbol_mode_u_c1": "1802",
+      "monthly_median_size_u_c1": 3.0,
+      "monthly_median_size_u_a": 0.0
+    },
+    {
+      "group_name": "油電燃氣業",
+      "top1_turnover_share_median_u_c1": 0.7989,
+      "top1_symbol_mode_u_c1": "6505",
+      "monthly_median_size_u_c1": 3.0,
+      "monthly_median_size_u_a": 0.0
+    },
+    {
+      "group_name": "水泥工業",
+      "top1_turnover_share_median_u_c1": 0.661,
+      "top1_symbol_mode_u_c1": "1101",
+      "monthly_median_size_u_c1": 3.0,
+      "monthly_median_size_u_a": 1.0
+    },
+    {
+      "group_name": "文化創意業",
+      "top1_turnover_share_median_u_c1": 0.6394,
+      "top1_symbol_mode_u_c1": "3293",
+      "monthly_median_size_u_c1": 9.0,
+      "monthly_median_size_u_a": 1.0
+    },
+    {
+      "group_name": "食品工業",
+      "top1_turnover_share_median_u_c1": 0.5782,
+      "top1_symbol_mode_u_c1": "1216",
+      "monthly_median_size_u_c1": 11.0,
+      "monthly_median_size_u_a": 1.0
+    },
+    {
+      "group_name": "電器電纜",
+      "top1_turnover_share_median_u_c1": 0.5535,
+      "top1_symbol_mode_u_c1": "1605",
+      "monthly_median_size_u_c1": 7.0,
+      "monthly_median_size_u_a": 1.0
+    },
+    {
+      "group_name": "貿易百貨",
+      "top1_turnover_share_median_u_c1": 0.5139,
+      "top1_symbol_mode_u_c1": "2912",
+      "monthly_median_size_u_c1": 6.0,
+      "monthly_median_size_u_a": 1.0
+    },
+    {
+      "group_name": "居家生活",
+      "top1_turnover_share_median_u_c1": 0.4742,
+      "top1_symbol_mode_u_c1": "8464",
+      "monthly_median_size_u_c1": 7.5,
+      "monthly_median_size_u_a": 0.0
+    },
+    {
+      "group_name": "數位雲端",
+      "top1_turnover_share_median_u_c1": 0.4608,
+      "top1_symbol_mode_u_c1": "8454",
+      "monthly_median_size_u_c1": 6.5,
+      "monthly_median_size_u_a": 0.5
+    },
+    {
+      "group_name": "綠能環保",
+      "top1_turnover_share_median_u_c1": 0.4542,
+      "top1_symbol_mode_u_c1": "3708",
+      "monthly_median_size_u_c1": 8.0,
+      "monthly_median_size_u_a": 0.0
+    },
+    {
+      "group_name": "橡膠工業",
+      "top1_turnover_share_median_u_c1": 0.4303,
+      "top1_symbol_mode_u_c1": "2105",
+      "monthly_median_size_u_c1": 8.0,
+      "monthly_median_size_u_a": 0.0
+    },
+    {
+      "group_name": "造紙工業",
+      "top1_turnover_share_median_u_c1": 0.3708,
+      "top1_symbol_mode_u_c1": "1909",
+      "monthly_median_size_u_c1": 5.0,
+      "monthly_median_size_u_a": 0.0
+    }
+  ],
+  "outputs": {
+    "industry_classification_coverage_csv": "/home/tsshih/mygits/quant/experiments/exp003a_sector_rotation/industry_classification_coverage.csv",
+    "group_universe_comparison_csv": "/home/tsshih/mygits/quant/experiments/exp003a_sector_rotation/group_universe_comparison.csv",
+    "preparation_diagnostics_json": "/home/tsshih/mygits/quant/experiments/exp003a_sector_rotation/preparation_diagnostics.json"
+  }
+}

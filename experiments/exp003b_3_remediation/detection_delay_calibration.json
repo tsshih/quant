@@ -1,0 +1,45 @@
+{
+  "experiment": "EXP003B.3_DETECTION_DELAY_STUDY",
+  "elapsed_s": 503.43,
+  "onset": 120,
+  "min_cluster_size": 5,
+  "calibrated_thresholds_from_dev_0_49": {
+    "ROLL_10D": {
+      "BUDGET_1PCT": 0.18,
+      "BUDGET_5PCT": 0.16,
+      "COMMON_045": 0.45
+    },
+    "ROLL_20D": {
+      "BUDGET_1PCT": 0.1,
+      "BUDGET_5PCT": 0.1,
+      "COMMON_045": 0.45
+    },
+    "ROLL_60D": {
+      "BUDGET_1PCT": 0.28,
+      "BUDGET_5PCT": 0.24,
+      "COMMON_045": 0.45
+    },
+    "ROLL_120D": {
+      "BUDGET_1PCT": 0.2,
+      "BUDGET_5PCT": 0.16,
+      "COMMON_045": 0.45
+    },
+    "EWMA_HL5": {
+      "BUDGET_1PCT": 0.12,
+      "BUDGET_5PCT": 0.1,
+      "COMMON_045": 0.45
+    },
+    "EWMA_HL10": {
+      "BUDGET_1PCT": 0.1,
+      "BUDGET_5PCT": 0.1,
+      "COMMON_045": 0.45
+    },
+    "EWMA_HL20": {
+      "BUDGET_1PCT": 0.1,
+      "BUDGET_5PCT": 0.1,
+      "COMMON_045": 0.45
+    }
+  },
+  "eval_rows": 210,
+  "fp_rows": 74
+}

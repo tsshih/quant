@@ -1,0 +1,104 @@
+{
+  "experiment": "EXP003B.2_PART_C_D_E_REMEDIATED_IN_EXP003B.3",
+  "seed": 42,
+  "all_cases_passed": true,
+  "synthetic_cases_count": 8,
+  "scale_benchmark": [
+    {
+      "n_stocks": 200,
+      "lookback": 60,
+      "wall_time_s": 0.0542,
+      "residual_time_s": 0.0037,
+      "corr_time_s": 0.0028,
+      "psd_time_s": 0.0065,
+      "corr_psd_time_s": 0.013,
+      "clustering_time_s": 0.0382,
+      "peak_python_alloc_mib": 2.12,
+      "process_peak_rss_mib": 113.48,
+      "clusters_found": 5,
+      "min_raw_eig": -0.0,
+      "min_final_eig": 0.0,
+      "was_psd_repaired": true
+    },
+    {
+      "n_stocks": 1000,
+      "lookback": 60,
+      "wall_time_s": 0.4355,
+      "residual_time_s": 0.0118,
+      "corr_time_s": 0.0152,
+      "psd_time_s": 0.2218,
+      "corr_psd_time_s": 0.2488,
+      "clustering_time_s": 0.1691,
+      "peak_python_alloc_mib": 41.1,
+      "process_peak_rss_mib": 159.32,
+      "clusters_found": 5,
+      "min_raw_eig": -0.0,
+      "min_final_eig": 0.0,
+      "was_psd_repaired": true
+    },
+    {
+      "n_stocks": 1800,
+      "lookback": 60,
+      "wall_time_s": 1.4506,
+      "residual_time_s": 0.0113,
+      "corr_time_s": 0.0393,
+      "psd_time_s": 1.0521,
+      "corr_psd_time_s": 1.1027,
+      "clustering_time_s": 0.2991,
+      "peak_python_alloc_mib": 128.91,
+      "process_peak_rss_mib": 253.09,
+      "clusters_found": 5,
+      "min_raw_eig": -0.0,
+      "min_final_eig": 0.0,
+      "was_psd_repaired": true
+    }
+  ],
+  "lineage_details": {
+    "case_6_events": [
+      {
+        "date": "T075",
+        "cluster_id": "CLU_0001",
+        "event_type": "NEW",
+        "parent_cluster_ids": "",
+        "jaccard_to_primary_parent": 0.0,
+        "overlap_to_primary_parent": 0.0,
+        "membership_turnover": 1.0,
+        "member_count": 16,
+        "members_hash": "2bbf8d76fed8"
+      },
+      {
+        "date": "T155",
+        "cluster_id": "CLU_0002",
+        "event_type": "SPLIT",
+        "parent_cluster_ids": "CLU_0001",
+        "jaccard_to_primary_parent": 0.5,
+        "overlap_to_primary_parent": 1.0,
+        "membership_turnover": 0.5,
+        "member_count": 8,
+        "members_hash": "4e28ed8c1d68"
+      },
+      {
+        "date": "T155",
+        "cluster_id": "CLU_0003",
+        "event_type": "SPLIT",
+        "parent_cluster_ids": "CLU_0001",
+        "jaccard_to_primary_parent": 0.5,
+        "overlap_to_primary_parent": 1.0,
+        "membership_turnover": 0.5,
+        "member_count": 8,
+        "members_hash": "246de81d2c47"
+      },
+      {
+        "date": "T235",
+        "cluster_id": "CLU_0004",
+        "event_type": "MERGE",
+        "parent_cluster_ids": "CLU_0002|CLU_0003",
+        "jaccard_to_primary_parent": 0.5,
+        "overlap_to_primary_parent": 1.0,
+        "membership_turnover": 0.5,
+        "member_count": 16,
+        "members_hash": "2bbf8d76fed8"
+      }
+    ]
+  }
+}

@@ -1,0 +1,206 @@
+{
+  "experiment": "EXP003B.3_C1_TERMINAL_AUDIT",
+  "total_terminated_symbols": 54,
+  "stage_b_existing_count": 20,
+  "c1_incremental_count": 34,
+  "old_month_crossed_total": 27,
+  "old_month_non_crossed_total": 27,
+  "calendar_crossed_h1": 27,
+  "calendar_crossed_h5": 27,
+  "calendar_crossed_h10": 27,
+  "calendar_crossed_h20": 27,
+  "newly_exposed_h20_symbols": [],
+  "prev_non_crossed_with_temp_missing_open": [
+    {
+      "symbol": "1787",
+      "name": "福盈科",
+      "entry_missing_open_days": 0,
+      "exit_missing_open_h20": 1
+    },
+    {
+      "symbol": "3144",
+      "name": "新揚科",
+      "entry_missing_open_days": 0,
+      "exit_missing_open_h20": 1
+    },
+    {
+      "symbol": "4144",
+      "name": "康聯-KY",
+      "entry_missing_open_days": 1,
+      "exit_missing_open_h20": 0
+    },
+    {
+      "symbol": "4180",
+      "name": "安成藥",
+      "entry_missing_open_days": 1,
+      "exit_missing_open_h20": 0
+    },
+    {
+      "symbol": "8497",
+      "name": "格威傳媒",
+      "entry_missing_open_days": 1,
+      "exit_missing_open_h20": 5
+    }
+  ],
+  "tightest_margin_prev_non_crossed": [
+    {
+      "symbol": "4945",
+      "name": "陞達科技",
+      "c1_last_holding_month": "2025-07",
+      "last_trading_date": "2025-09-01",
+      "margin_days_after_hm_end": 22,
+      "margin_days_after_h20_exit": 1
+    },
+    {
+      "symbol": "5480",
+      "name": "統盟",
+      "c1_last_holding_month": "2019-01",
+      "last_trading_date": "2019-03-20",
+      "margin_days_after_hm_end": 26,
+      "margin_days_after_h20_exit": 5
+    },
+    {
+      "symbol": "4180",
+      "name": "安成藥",
+      "c1_last_holding_month": "2019-05",
+      "last_trading_date": "2019-07-29",
+      "margin_days_after_hm_end": 40,
+      "margin_days_after_h20_exit": 19
+    },
+    {
+      "symbol": "1507",
+      "name": "永大",
+      "c1_last_holding_month": "2022-01",
+      "last_trading_date": "2022-04-13",
+      "margin_days_after_hm_end": 45,
+      "margin_days_after_h20_exit": 24
+    },
+    {
+      "symbol": "4144",
+      "name": "康聯-KY",
+      "c1_last_holding_month": "2020-07",
+      "last_trading_date": "2020-10-21",
+      "margin_days_after_hm_end": 55,
+      "margin_days_after_h20_exit": 34
+    }
+  ],
+  "focus_symbols": [
+    {
+      "symbol": "1902",
+      "name": "台紙",
+      "c1_last_holding_month": "2020-05",
+      "last_trading_date": "2020-05-25",
+      "post_termination_signal_days": 4,
+      "entry_after_last_trade_days": 1,
+      "exit_after_last_trade_h1": 2,
+      "exit_after_last_trade_h5": 6,
+      "exit_after_last_trade_h10": 11,
+      "exit_after_last_trade_h20": 21,
+      "margin_days_after_h20_exit": -25,
+      "termination_type": "CASH_ACQUISITION_PRIVATIZATION",
+      "successor_symbols": "",
+      "successor_coverage_status": "N/A_CASH_ONLY"
+    },
+    {
+      "symbol": "3698",
+      "name": "隆達",
+      "c1_last_holding_month": "2020-12",
+      "last_trading_date": "2020-12-23",
+      "post_termination_signal_days": 6,
+      "entry_after_last_trade_days": 1,
+      "exit_after_last_trade_h1": 2,
+      "exit_after_last_trade_h5": 6,
+      "exit_after_last_trade_h10": 11,
+      "exit_after_last_trade_h20": 21,
+      "margin_days_after_h20_exit": -27,
+      "termination_type": "STOCK_FOR_STOCK_HOLDCO_MERGER",
+      "successor_symbols": "3714",
+      "successor_coverage_status": "YES_IN_STAGE_B_963"
+    },
+    {
+      "symbol": "4944",
+      "name": "兆遠",
+      "c1_last_holding_month": "2023-10",
+      "last_trading_date": "2023-10-25",
+      "post_termination_signal_days": 4,
+      "entry_after_last_trade_days": 1,
+      "exit_after_last_trade_h1": 2,
+      "exit_after_last_trade_h5": 6,
+      "exit_after_last_trade_h10": 11,
+      "exit_after_last_trade_h20": 16,
+      "margin_days_after_h20_exit": -25,
+      "termination_type": "STOCK_FOR_STOCK_MERGER",
+      "successor_symbols": "6488",
+      "successor_coverage_status": "YES_IN_STAGE_B_963"
+    },
+    {
+      "symbol": "4945",
+      "name": "陞達科技",
+      "c1_last_holding_month": "2025-07",
+      "last_trading_date": "2025-09-01",
+      "post_termination_signal_days": 0,
+      "entry_after_last_trade_days": 0,
+      "exit_after_last_trade_h1": 0,
+      "exit_after_last_trade_h5": 0,
+      "exit_after_last_trade_h10": 0,
+      "exit_after_last_trade_h20": 0,
+      "margin_days_after_h20_exit": 1,
+      "termination_type": "UNVERIFIED_NON_CROSSING",
+      "successor_symbols": "UNKNOWN",
+      "successor_coverage_status": "NOT_CROSSING_C1_HOLDING_NEEDS_AUDIT"
+    },
+    {
+      "symbol": "5383",
+      "name": "金利",
+      "c1_last_holding_month": "2024-05",
+      "last_trading_date": "2024-05-22",
+      "post_termination_signal_days": 7,
+      "entry_after_last_trade_days": 1,
+      "exit_after_last_trade_h1": 2,
+      "exit_after_last_trade_h5": 6,
+      "exit_after_last_trade_h10": 11,
+      "exit_after_last_trade_h20": 21,
+      "margin_days_after_h20_exit": -28,
+      "termination_type": "STOCK_FOR_STOCK_MERGER",
+      "successor_symbols": "3653",
+      "successor_coverage_status": "YES_IN_STAGE_B_963"
+    },
+    {
+      "symbol": "5820",
+      "name": "日盛金",
+      "c1_last_holding_month": "2022-11",
+      "last_trading_date": "2022-10-31",
+      "post_termination_signal_days": 22,
+      "entry_after_last_trade_days": 1,
+      "exit_after_last_trade_h1": 2,
+      "exit_after_last_trade_h5": 6,
+      "exit_after_last_trade_h10": 11,
+      "exit_after_last_trade_h20": 21,
+      "margin_days_after_h20_exit": -43,
+      "termination_type": "EXP002A4B_AUDITED",
+      "successor_symbols": "2881",
+      "successor_coverage_status": "IN_EXP002A4B_AUDIT"
+    }
+  ],
+  "dynamic_manifest_reconciliation": {
+    "c1_union_symbols": 1785,
+    "stage_b_existing_manifest_symbols": 963,
+    "overlap_c1_and_stage_b": 961,
+    "stage_b_only_symbols": [
+      "0050",
+      "2887I"
+    ],
+    "incremental_ordinary_symbols": 824,
+    "additional_settlement_dependency_symbols": [
+      "2883B",
+      "3716",
+      "3717"
+    ],
+    "additional_settlement_dependency_count": 3,
+    "total_additional_unique_securities": 827,
+    "estimated_additional_finmind_requests": 1654,
+    "reusable_official_bulk_requests": 28,
+    "reusable_market_wide_finmind_split": 1
+  },
+  "extra_untracked_public_successors_found": []
+}
