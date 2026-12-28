@@ -255,12 +255,16 @@ def compose_chronological_events(
         day_share_factor = 1.0
         day_cash_per_entering_share = 0.0
 
-        # Validate all events on this date first (INVALID takes precedence over UNSUPPORTED)
+        # Validate all events on this date first (INVALID > PIT-quarantined > UNSUPPORTED)
         day_unsupported = False
+        day_pit_quarantined = False
         for ev in day_events:
             ev_id = str(ev.get("event_id") or "")
             if ev_id:
                 event_ids.append(ev_id)
+            if bool(ev.get("pit_quarantined", False)):
+                day_pit_quarantined = True
+                continue
             ev_type = str(ev.get("event_type") or CorporateActionEventType.OTHER.value)
             val_status = str(ev.get("validation_status") or "")
             cash = ev.get("cash_per_old_share")
@@ -275,6 +279,14 @@ def compose_chronological_events(
                 )
             if not is_event_supported_for_adjustment(ev_type, val_status, cash, ratio):
                 day_unsupported = True
+
+        if day_pit_quarantined:
+            return (
+                float("nan"),
+                float("nan"),
+                PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value,
+                event_ids,
+            )
 
         if day_unsupported:
             return (
@@ -837,6 +849,7 @@ def compute_adjusted_and_total_return_series(
     require_eligibility_metadata: bool = False,
     coverage_assessments: Mapping[str, CoverageAssessment] | None = None,
     allow_segment_recovery: bool = True,
+    quarantine_unverified_pit: bool = False,
 ) -> pd.DataFrame:
     """Compute forward split-adjusted prices and forward gross Total Return Index.
 
@@ -898,7 +911,11 @@ def compute_adjusted_and_total_return_series(
 
     events_by_sym: dict[str, list[dict[str, Any]]] = {}
     if corporate_actions is not None and not corporate_actions.empty:
-        deduped_ca = deduplicate_corporate_actions(corporate_actions, as_of=as_of)
+        deduped_ca = deduplicate_corporate_actions(
+            corporate_actions,
+            as_of=as_of,
+            preserve_unverified_pit=quarantine_unverified_pit,
+        )
         for rec in deduped_ca.to_dict(orient="records"):
             sym = str(rec["symbol"]).strip()
             events_by_sym.setdefault(sym, []).append(rec)
@@ -1247,6 +1264,7 @@ def compute_incremental_adjusted_and_total_return(
     require_eligibility_metadata: bool = False,
     coverage_assessments: Mapping[str, CoverageAssessment] | None = None,
     allow_segment_recovery: bool = True,
+    quarantine_unverified_pit: bool = False,
 ) -> pd.DataFrame:
     """Incrementally extend an existing derived series with authoritative invalidation.
 
@@ -1504,6 +1522,7 @@ def compute_open_to_open_holding_return(
     research_markets: Sequence[str] = DEFAULT_RESEARCH_MARKETS,
     require_eligibility_metadata: bool = False,
     coverage_assessment: CoverageAssessment | None = None,
+    quarantine_unverified_pit: bool = False,
 ) -> HoldingPeriodReturnResult:
     """Compute exact gross open-to-open holding-period return over ``(entry_date, exit_date]``.
 
@@ -1669,10 +1688,15 @@ def compute_open_to_open_holding_return(
             notes=f"incomplete corporate_actions coverage: {coverage_assessment.status.value}",
         )
 
-    # Deduplicate corporate actions strictly respecting as_of (and always excluding NaT)
+    # Deduplicate corporate actions strictly respecting as_of; when quarantine_unverified_pit=True,
+    # missing-announcement events quarantine the holding period instead of appearing as zero-event.
     prepared_events: list[tuple[date, dict[str, Any]]] = []
     if corporate_actions is not None and not corporate_actions.empty:
-        deduped = deduplicate_corporate_actions(corporate_actions, as_of=as_of)
+        deduped = deduplicate_corporate_actions(
+            corporate_actions,
+            as_of=as_of,
+            preserve_unverified_pit=quarantine_unverified_pit,
+        )
         if not deduped.empty:
             sym_ca = deduped[deduped["symbol"].astype(str).str.strip() == sym]
             for ev in sym_ca.to_dict(orient="records"):
@@ -1702,11 +1726,12 @@ def compute_open_to_open_holding_return(
             sf, cash_per_share, ev_status, ev_ids = compose_chronological_events(mid_events)
             applied_ids.extend(ev_ids)
             if ev_status != PriceAdjustmentStatus.VALID.value:
-                hp_status = (
-                    HoldingPeriodReturnStatus.INVALID_EVENT.value
-                    if ev_status == PriceAdjustmentStatus.INVALID_EVENT.value
-                    else HoldingPeriodReturnStatus.UNSUPPORTED_CORPORATE_ACTION.value
-                )
+                if ev_status == PriceAdjustmentStatus.INVALID_EVENT.value:
+                    hp_status = HoldingPeriodReturnStatus.INVALID_EVENT.value
+                elif ev_status == PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value:
+                    hp_status = HoldingPeriodReturnStatus.UNVERIFIED_CORPORATE_ACTIONS.value
+                else:
+                    hp_status = HoldingPeriodReturnStatus.UNSUPPORTED_CORPORATE_ACTION.value
                 return HoldingPeriodReturnResult(
                     symbol=sym,
                     entry_date=entry_date,
@@ -1729,11 +1754,12 @@ def compute_open_to_open_holding_return(
     sf_exit, cash_exit, ev_status_exit, ev_ids_exit = compose_chronological_events(exit_events)
     applied_ids.extend(ev_ids_exit)
     if ev_status_exit != PriceAdjustmentStatus.VALID.value:
-        hp_status = (
-            HoldingPeriodReturnStatus.INVALID_EVENT.value
-            if ev_status_exit == PriceAdjustmentStatus.INVALID_EVENT.value
-            else HoldingPeriodReturnStatus.UNSUPPORTED_CORPORATE_ACTION.value
-        )
+        if ev_status_exit == PriceAdjustmentStatus.INVALID_EVENT.value:
+            hp_status = HoldingPeriodReturnStatus.INVALID_EVENT.value
+        elif ev_status_exit == PriceAdjustmentStatus.UNVERIFIED_CORPORATE_ACTIONS.value:
+            hp_status = HoldingPeriodReturnStatus.UNVERIFIED_CORPORATE_ACTIONS.value
+        else:
+            hp_status = HoldingPeriodReturnStatus.UNSUPPORTED_CORPORATE_ACTION.value
         return HoldingPeriodReturnResult(
             symbol=sym,
             entry_date=entry_date,

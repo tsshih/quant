@@ -22,25 +22,27 @@ Key safety invariants:
 
 from __future__ import annotations
 
+import email.utils
 import gzip
 import hashlib
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import pandas as pd
 
-from twquant.data.coverage import CoverageStatus
+from twquant.data.coverage import CoverageRecord, CoverageStatus
 from twquant.data.schemas import sanitize_metadata_params
 from twquant.domain import TAIPEI_TZ
 
@@ -86,8 +88,8 @@ _TWSE_VALID_EMPTY_STATS: tuple[str, ...] = (
     "沒有符合條件",
 )
 
-# Retryable HTTP status codes
-_RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+# Retryable HTTP status codes (402 included for FinMind hourly quota exhaustion)
+_RETRYABLE_HTTP_STATUS = frozenset({402, 429, 500, 502, 503, 504})
 
 # Default rate limits
 FINMIND_ANON_REQ_PER_HOUR = 300
@@ -280,6 +282,146 @@ def _to_roc_date(d: date) -> str:
     return f"{d.year - 1911}/{d.month:02d}/{d.day:02d}"
 
 
+_ROC_SLASH_RE = re.compile(r"^(\d{2,3})/(\d{1,2})/(\d{1,2})$")
+_ROC_ZH_RE = re.compile(r"^(\d{2,3})年(\d{1,2})月(\d{1,2})日$")
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_COMPACT_DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_DATE_QUERY_PARAM_KEYS: tuple[str, ...] = (
+    "start_date",
+    "end_date",
+    "startDate",
+    "endDate",
+    "d",
+    "ed",
+    "date",
+)
+_PAIRED_DATE_QUERY_PARAMS: tuple[tuple[str, str], ...] = (
+    ("start_date", "end_date"),
+    ("startDate", "endDate"),
+    ("d", "ed"),
+)
+_TWSE_MIN_COLS: dict[str, int] = {
+    "twse_twt49u": 11,
+    "twse_twtauu": 10,
+    "twse_twtb8u": 9,
+}
+_TPEX_MIN_COLS = 15
+_FINMIND_OK_MSGS: frozenset[str] = frozenset({"success", "ok"})
+
+
+def _parse_roc_or_iso_date(raw: Any) -> date | None:
+    """Parse ISO ``YYYY-MM-DD``, compact ``YYYYMMDD``, or ROC dates without guessing."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        m = _ISO_DATE_RE.match(s)
+        if m:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        m = _COMPACT_DATE_RE.match(s)
+        if m:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        m = _ROC_SLASH_RE.match(s)
+        if m:
+            return date(int(m.group(1)) + 1911, int(m.group(2)), int(m.group(3)))
+        m = _ROC_ZH_RE.match(s)
+        if m:
+            return date(int(m.group(1)) + 1911, int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    return None
+
+
+def _coerce_optional_date(val: date | str | None, label: str) -> date | None:
+    if val is None:
+        return None
+    parsed = _parse_roc_or_iso_date(val)
+    if parsed is None:
+        raise ValueError(f"Invalid {label}: {val!r}")
+    return parsed
+
+
+def _validate_request_param_dates(
+    params: Mapping[str, Any],
+    outer_start: date,
+    outer_end: date,
+    label: str,
+) -> None:
+    """Validate all date query parameters against holdout cutoff and outer bounds."""
+    parsed_params: dict[str, date] = {}
+    for key in _DATE_QUERY_PARAM_KEYS:
+        if key not in params:
+            continue
+        raw = params[key]
+        if raw is None or str(raw).strip() == "":
+            raise StageBGuardError(f"{label}.params[{key!r}] is empty date value")
+        parsed = _parse_roc_or_iso_date(raw)
+        if parsed is None:
+            raise StageBGuardError(f"{label}.params[{key!r}] unparseable date: {raw!r}")
+        _assert_authorized_date(parsed, f"{label}.params[{key!r}]")
+        if not (outer_start <= parsed <= outer_end):
+            raise StageBGuardError(
+                f"{label}.params[{key!r}]={parsed.isoformat()} outside outer window "
+                f"[{outer_start.isoformat()}, {outer_end.isoformat()}]"
+            )
+        parsed_params[key] = parsed
+
+    for start_key, end_key in _PAIRED_DATE_QUERY_PARAMS:
+        if (
+            start_key in parsed_params
+            and end_key in parsed_params
+            and parsed_params[start_key] > parsed_params[end_key]
+        ):
+            raise StageBGuardError(
+                f"{label}.params[{start_key!r}]={parsed_params[start_key].isoformat()} > "
+                f"{label}.params[{end_key!r}]={parsed_params[end_key].isoformat()}"
+            )
+
+
+def _parse_retry_after_header(
+    raw_val: str | None,
+    *,
+    now_utc: datetime | None = None,
+) -> float | None:
+    """Parse ``Retry-After`` header as numeric delay seconds or RFC 7231 HTTP-date."""
+    if raw_val is None:
+        return None
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        target = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    target = target.replace(tzinfo=UTC) if target.tzinfo is None else target.astimezone(UTC)
+    ref = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    return max(0.0, (target - ref).total_seconds())
+
+
+def _resolve_request_market(security_role: str | None, symbol: str | None) -> str | None:
+    """Map Stage B ``security_role`` to explicit canonical coverage market (never guesses)."""
+    role_u = str(security_role or "").strip().upper()
+    if role_u == "ALL_TWSE":
+        return "TWSE"
+    if role_u == "ALL_TPEX":
+        return "TPEX"
+    if role_u == "ALL_MARKET":
+        return "ALL_MARKET"
+    if symbol is not None and str(symbol).strip():
+        return None
+    return "UNKNOWN"
+
+
 @dataclass(frozen=True)
 class StageBScopeSecurity:
     """Single security in the Stage B corporate-action acquisition scope."""
@@ -345,9 +487,16 @@ class StageBRequestSpec:
 
     def __post_init__(self) -> None:
         _assert_not_stage_a_endpoint(self.endpoint_url, self.dataset, self.params)
-        _assert_authorized_date(date.fromisoformat(self.start_date), f"{self.request_id}.start")
-        _assert_authorized_date(date.fromisoformat(self.end_date), f"{self.request_id}.end")
+        start_d = date.fromisoformat(self.start_date)
+        end_d = date.fromisoformat(self.end_date)
+        _assert_authorized_date(start_d, f"{self.request_id}.start")
+        _assert_authorized_date(end_d, f"{self.request_id}.end")
+        if end_d < start_d:
+            raise StageBGuardError(
+                f"{self.request_id}: end_date {self.end_date} < start_date {self.start_date}"
+            )
         sanitized = sanitize_params(self.params)
+        _validate_request_param_dates(sanitized, start_d, end_d, self.request_id)
         object.__setattr__(self, "params", sanitized)
         if self.symbol is not None:
             object.__setattr__(self, "symbol", str(self.symbol).strip())
@@ -388,6 +537,7 @@ class StageBScope:
     pit_safety_contract: dict[str, Any]
     union_csv_path: str
     stage_a_dir: str | None
+    union_csv_sha256: str = ""
 
 
 def _inspect_stage_a_symbol_coverage(
@@ -457,6 +607,7 @@ def load_stage_b_scope(
     if not union_csv.is_file():
         raise FileNotFoundError(f"Historical constituent union CSV not found: {union_csv}")
 
+    union_csv_sha256 = hashlib.sha256(union_csv.read_bytes()).hexdigest()
     union_df = pd.read_csv(union_csv, dtype={"symbol": str})
     if "symbol" not in union_df.columns:
         raise ValueError(f"Missing 'symbol' column in {union_csv}")
@@ -635,6 +786,7 @@ def load_stage_b_scope(
         pit_safety_contract=pit_safety_contract,
         union_csv_path=str(union_csv),
         stage_a_dir=str(stage_a_dir) if stage_a_dir is not None else None,
+        union_csv_sha256=union_csv_sha256,
     )
 
 
@@ -888,8 +1040,23 @@ def build_stage_b_manifest(
     )
     opt_extra_stage_a_rows = sum(int(s.stage_a_price_rows or 0) for s in opt_excluded)
 
+    providers_filter_norm = sorted(allowed_providers) if allowed_providers is not None else None
+    fp_raw = json.dumps(
+        {
+            "union_csv_sha256": scope.union_csv_sha256,
+            "include_optional_settlement": scope.include_optional_settlement,
+            "providers_filter": providers_filter_norm,
+            "request_ids": [r.request_id for r in requests],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    manifest_fingerprint = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()
+
     return {
         "schema_version": STAGE_B_MANIFEST_SCHEMA_VERSION,
+        "manifest_fingerprint": manifest_fingerprint,
         "generated_at": gen_ts,
         "mode": "DRY_RUN_PREPARATION_ONLY",
         "authorized_date_range": {
@@ -906,7 +1073,9 @@ def build_stage_b_manifest(
             "benchmarks": scope.benchmark_count,
             "settlement_only": scope.settlement_only_count,
             "include_optional_settlement": scope.include_optional_settlement,
+            "providers_filter": providers_filter_norm,
             "union_csv_path": scope.union_csv_path,
+            "union_csv_sha256": scope.union_csv_sha256,
             "stage_a_dir": scope.stage_a_dir,
             "roles_excluded_from_ranking": [
                 s.symbol for s in scope.required_securities if not s.included_in_research_ranking
@@ -1028,8 +1197,15 @@ def validate_manifest_document(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
         try:
             _assert_not_stage_a_endpoint(url, ds, params)
-            _assert_authorized_date(date.fromisoformat(str(r["start_date"])), f"{rid}.start_date")
-            _assert_authorized_date(date.fromisoformat(str(r["end_date"])), f"{rid}.end_date")
+            outer_start = date.fromisoformat(str(r["start_date"]))
+            outer_end = date.fromisoformat(str(r["end_date"]))
+            _assert_authorized_date(outer_start, f"{rid}.start_date")
+            _assert_authorized_date(outer_end, f"{rid}.end_date")
+            if outer_end < outer_start:
+                raise StageBGuardError(
+                    f"end_date ({outer_end.isoformat()}) < start_date ({outer_start.isoformat()})"
+                )
+            _validate_request_param_dates(params, outer_start, outer_end, rid)
         except (StageBGuardError, KeyError, ValueError) as exc:
             errors.append(f"Request[{idx}] {rid}: {exc}")
 
@@ -1113,12 +1289,7 @@ class UrllibStageBTransport:
             body = exc.read() if exc.fp is not None else b""
             hdrs = {str(k).lower(): str(v) for k, v in (exc.headers or {}).items()}
             retry_after_raw = hdrs.get("retry-after")
-            retry_after: float | None = None
-            if retry_after_raw is not None:
-                try:
-                    retry_after = float(retry_after_raw)
-                except ValueError:
-                    retry_after = None
+            retry_after = _parse_retry_after_header(retry_after_raw)
             msg = redact_secrets(f"HTTP {exc.code} for {url}: {exc.reason}", secrets)
             if exc.code in _RETRYABLE_HTTP_STATUS:
                 raise TransportError(
@@ -1209,15 +1380,63 @@ class PayloadValidationResult:
     schema_note: str = ""
 
 
-def validate_stage_b_payload(dataset: str, raw_bytes: bytes) -> PayloadValidationResult:
-    """Strictly validate raw response bytes against provider-specific schemas.
+def _check_economic_date_bounds(
+    parsed_date: date | None,
+    *,
+    raw_value: Any,
+    dataset: str,
+    field_label: str,
+    row_idx: int,
+    min_d: date | None,
+    max_d: date | None,
+    enforce_range: bool = True,
+    enforce_holdout: bool = True,
+) -> None:
+    if parsed_date is None:
+        raise SchemaDriftError(
+            f"{dataset}: row[{row_idx}] invalid {field_label} date value: {raw_value!r}"
+        )
+    if enforce_holdout and parsed_date > MAX_AUTHORIZED_STAGE_B_DATE:
+        raise SchemaDriftError(
+            f"{dataset}: row[{row_idx}] {field_label}={parsed_date.isoformat()} exceeds "
+            f"authorized cutoff {MAX_AUTHORIZED_STAGE_B_DATE.isoformat()} (2026 holdout forbidden)"
+        )
+    if enforce_range:
+        if min_d is not None and parsed_date < min_d:
+            raise SchemaDriftError(
+                f"{dataset}: row[{row_idx}] {field_label}={parsed_date.isoformat()} < "
+                f"requested min_date={min_d.isoformat()}"
+            )
+        if max_d is not None and parsed_date > max_d:
+            raise SchemaDriftError(
+                f"{dataset}: row[{row_idx}] {field_label}={parsed_date.isoformat()} > "
+                f"requested max_date={max_d.isoformat()}"
+            )
+
+
+def validate_stage_b_payload(
+    dataset: str,
+    raw_bytes: bytes,
+    *,
+    expected_symbol: str | None = None,
+    min_date: date | str | None = None,
+    max_date: date | str | None = None,
+    market_scope: str | None = None,
+) -> PayloadValidationResult:
+    """Strictly validate raw response bytes against provider schemas and request context.
 
     Distinguishes:
-    - ``SUCCEEDED_NON_EMPTY``: valid schema with ``row_count > 0``
+    - ``SUCCEEDED_NON_EMPTY``: valid schema & every row passes symbol/economic-date checks
     - ``SUCCEEDED_EMPTY``: documented authoritative empty response (``row_count == 0``)
     Raises ``SchemaDriftError`` or ``InvalidEmptyResponseError`` on malformed, HTML,
-    truncated, drifted, or non-authoritative empty responses.
+    truncated, drifted, error-envelope, cross-symbol, out-of-range, or non-authoritative
+    empty responses.
     """
+    _ = market_scope  # Reserved for future provider-specific market assertions
+    exp_sym = str(expected_symbol).strip() if expected_symbol is not None else None
+    min_d = _coerce_optional_date(min_date, "min_date")
+    max_d = _coerce_optional_date(max_date, "max_date")
+
     if not raw_bytes or not raw_bytes.strip():
         raise InvalidEmptyResponseError(f"{dataset}: empty response body (0 bytes)")
 
@@ -1234,22 +1453,43 @@ def validate_stage_b_payload(dataset: str, raw_bytes: bytes) -> PayloadValidatio
     if not isinstance(payload, Mapping):
         raise SchemaDriftError(f"{dataset}: expected JSON object, got {type(payload).__name__}")
 
-    if dataset in ("twse_twt49u", "twse_twtauu", "twse_twtb8u"):
+    if dataset in _TWSE_MIN_COLS:
         stat = str(payload.get("stat", "")).strip()
         if stat == "OK":
             data = payload.get("data")
             fields = payload.get("fields")
             if not isinstance(data, list) or not isinstance(fields, list):
                 raise SchemaDriftError(f"{dataset}: stat=OK missing list 'data' or 'fields'")
+            min_cols = _TWSE_MIN_COLS[dataset]
             if data:
-                min_cols = (
-                    11 if dataset == "twse_twt49u" else (10 if dataset == "twse_twtauu" else 1)
-                )
-                sample = data[0]
-                if not isinstance(sample, list) or len(sample) < min_cols:
+                if len(fields) < min_cols:
                     raise SchemaDriftError(
-                        f"{dataset}: row schema drift (expected list len >= {min_cols})"
+                        f"{dataset}: fields schema drift (expected len >= {min_cols}, "
+                        f"got {len(fields)})"
                     )
+                for idx, row in enumerate(data):
+                    if not isinstance(row, list) or len(row) < min_cols:
+                        raise SchemaDriftError(
+                            f"{dataset}: row[{idx}] schema drift (expected list len >= {min_cols})"
+                        )
+                    d_val = _parse_roc_or_iso_date(row[0])
+                    _check_economic_date_bounds(
+                        d_val,
+                        raw_value=row[0],
+                        dataset=dataset,
+                        field_label="date",
+                        row_idx=idx,
+                        min_d=min_d,
+                        max_d=max_d,
+                    )
+                    sym_val = str(row[1]).strip() if row[1] is not None else ""
+                    if not sym_val:
+                        raise SchemaDriftError(f"{dataset}: row[{idx}] empty symbol in col[1]")
+                    if exp_sym is not None and sym_val != exp_sym:
+                        raise SchemaDriftError(
+                            f"{dataset}: row[{idx}] symbol mismatch expected={exp_sym!r}, "
+                            f"got={sym_val!r}"
+                        )
                 return PayloadValidationResult(
                     status=RequestStatus.SUCCEEDED_NON_EMPTY,
                     row_count=len(data),
@@ -1274,9 +1514,18 @@ def validate_stage_b_payload(dataset: str, raw_bytes: bytes) -> PayloadValidatio
         raise SchemaDriftError(f"{dataset}: unexpected TWSE stat={stat!r}")
 
     if dataset == "tpex_exdailyq":
+        if payload.get("error"):
+            raise InvalidEmptyResponseError(
+                f"tpex_exdailyq: error field present: {payload.get('error')!r}"
+            )
         if "tables" not in payload:
             raise SchemaDriftError(
                 "tpex_exdailyq: missing 'tables' key (possible legacy aaData schema drift)"
+            )
+        stat_raw = payload.get("stat")
+        if stat_raw is None or str(stat_raw).strip().lower() != "ok":
+            raise InvalidEmptyResponseError(
+                f"tpex_exdailyq: non-ok or missing TPEx stat={stat_raw!r}"
             )
         tables = payload.get("tables")
         if not isinstance(tables, list):
@@ -1286,7 +1535,7 @@ def validate_stage_b_payload(dataset: str, raw_bytes: bytes) -> PayloadValidatio
                 status=RequestStatus.SUCCEEDED_EMPTY,
                 row_count=0,
                 is_empty_authoritative=True,
-                schema_note="tpex_empty_tables",
+                schema_note="tpex_ok_empty_tables",
             )
         t0 = tables[0]
         if not isinstance(t0, Mapping) or "data" not in t0:
@@ -1301,9 +1550,30 @@ def validate_stage_b_payload(dataset: str, raw_bytes: bytes) -> PayloadValidatio
                 is_empty_authoritative=True,
                 schema_note="tpex_ok_empty_data",
             )
-        sample = rows[0]
-        if not isinstance(sample, list) or len(sample) < 15:
-            raise SchemaDriftError("tpex_exdailyq: row schema drift (expected list len >= 15)")
+        for idx, row in enumerate(rows):
+            if not isinstance(row, list) or len(row) < _TPEX_MIN_COLS:
+                raise SchemaDriftError(
+                    f"tpex_exdailyq: row[{idx}] schema drift "
+                    f"(expected list len >= {_TPEX_MIN_COLS})"
+                )
+            d_val = _parse_roc_or_iso_date(row[0])
+            _check_economic_date_bounds(
+                d_val,
+                raw_value=row[0],
+                dataset=dataset,
+                field_label="ex_date",
+                row_idx=idx,
+                min_d=min_d,
+                max_d=max_d,
+            )
+            sym_val = str(row[1]).strip() if row[1] is not None else ""
+            if not sym_val:
+                raise SchemaDriftError(f"tpex_exdailyq: row[{idx}] empty symbol in col[1]")
+            if exp_sym is not None and sym_val != exp_sym:
+                raise SchemaDriftError(
+                    f"tpex_exdailyq: row[{idx}] symbol mismatch expected={exp_sym!r}, "
+                    f"got={sym_val!r}"
+                )
         return PayloadValidationResult(
             status=RequestStatus.SUCCEEDED_NON_EMPTY,
             row_count=len(rows),
@@ -1317,7 +1587,7 @@ def validate_stage_b_payload(dataset: str, raw_bytes: bytes) -> PayloadValidatio
         status_val = payload.get("status")
         msg = str(payload.get("msg", "")).strip()
         data = payload.get("data")
-        if status_val not in (200, "200") or "success" not in msg.lower():
+        if status_val not in (200, "200") or msg.lower() not in _FINMIND_OK_MSGS:
             raise InvalidEmptyResponseError(
                 f"{dataset}: non-success FinMind envelope status={status_val!r}, msg={msg!r}"
             )
@@ -1330,15 +1600,77 @@ def validate_stage_b_payload(dataset: str, raw_bytes: bytes) -> PayloadValidatio
                 is_empty_authoritative=True,
                 schema_note="finmind_200_success_empty",
             )
-        sample = data[0]
-        if not isinstance(sample, Mapping):
-            raise SchemaDriftError(f"{dataset}: FinMind data[0] must be an object")
         req_keys = (
             {"date", "stock_id"} if dataset != "finmind_split" else {"date", "stock_id", "type"}
         )
-        missing_keys = sorted(req_keys - set(sample.keys()))
-        if missing_keys:
-            raise SchemaDriftError(f"{dataset}: FinMind row missing keys {missing_keys}")
+        for idx, row in enumerate(data):
+            if not isinstance(row, Mapping):
+                raise SchemaDriftError(f"{dataset}: FinMind data[{idx}] must be an object")
+            missing_keys = sorted(req_keys - set(row.keys()))
+            if missing_keys:
+                raise SchemaDriftError(f"{dataset}: FinMind row[{idx}] missing keys {missing_keys}")
+            sym_val = str(row.get("stock_id") or "").strip()
+            if not sym_val:
+                raise SchemaDriftError(f"{dataset}: FinMind row[{idx}] empty stock_id")
+            if exp_sym is not None and sym_val != exp_sym:
+                raise SchemaDriftError(
+                    f"{dataset}: FinMind row[{idx}] stock_id mismatch expected={exp_sym!r}, "
+                    f"got={sym_val!r}"
+                )
+            d_raw = row.get("date")
+            d_val = _parse_roc_or_iso_date(d_raw)
+            _check_economic_date_bounds(
+                d_val,
+                raw_value=d_raw,
+                dataset=dataset,
+                field_label="date",
+                row_idx=idx,
+                min_d=min_d,
+                max_d=max_d,
+            )
+            if dataset == "finmind_dividend":
+                # Ex-dividend economic dates must stay inside request window & <= 2025-12-31.
+                for ex_key in ("CashExDividendTradingDate", "StockExDividendTradingDate"):
+                    ex_raw = row.get(ex_key)
+                    if ex_raw is not None and str(ex_raw).strip() != "":
+                        _check_economic_date_bounds(
+                            _parse_roc_or_iso_date(ex_raw),
+                            raw_value=ex_raw,
+                            dataset=dataset,
+                            field_label=ex_key,
+                            row_idx=idx,
+                            min_d=min_d,
+                            max_d=max_d,
+                        )
+                # AnnouncementDate may precede min_date (e.g., Dec prior year), but <= 2025-12-31.
+                ann_raw = row.get("AnnouncementDate")
+                if ann_raw is not None and str(ann_raw).strip() != "":
+                    _check_economic_date_bounds(
+                        _parse_roc_or_iso_date(ann_raw),
+                        raw_value=ann_raw,
+                        dataset=dataset,
+                        field_label="AnnouncementDate",
+                        row_idx=idx,
+                        min_d=None,
+                        max_d=None,
+                        enforce_range=False,
+                        enforce_holdout=True,
+                    )
+                # CashDividendPaymentDate is a settlement date: legitimate late-Dec-2025
+                # ex-dividend rows pay in Jan 2026, so validate date syntax ONLY.
+                pay_raw = row.get("CashDividendPaymentDate")
+                if pay_raw is not None and str(pay_raw).strip() != "":
+                    _check_economic_date_bounds(
+                        _parse_roc_or_iso_date(pay_raw),
+                        raw_value=pay_raw,
+                        dataset=dataset,
+                        field_label="CashDividendPaymentDate",
+                        row_idx=idx,
+                        min_d=None,
+                        max_d=None,
+                        enforce_range=False,
+                        enforce_holdout=False,
+                    )
         return PayloadValidationResult(
             status=RequestStatus.SUCCEEDED_NON_EMPTY,
             row_count=len(data),
@@ -1404,29 +1736,139 @@ class StageBAcquisitionPipeline:
     def _secrets(self) -> tuple[str, ...]:
         return (self._finmind_token,) if self._finmind_token else ()
 
-    def _load_state(self) -> dict[str, dict[str, Any]]:
+    def _load_state_with_diagnostics(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """Load JSONL fetch state while recording any corrupted or truncated lines."""
         latest: dict[str, dict[str, Any]] = {}
+        corrupt: list[dict[str, Any]] = []
         if not self.state_path.is_file():
-            return latest
-        for line in self.state_path.read_text(encoding="utf-8").splitlines():
+            return latest, corrupt
+        raw_bytes = self.state_path.read_bytes()
+        if not raw_bytes:
+            return latest, corrupt
+        ends_with_newline = raw_bytes.endswith(b"\n")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            corrupt.append({"line_no": 0, "error": f"utf8_decode_error: {exc}", "snippet": ""})
+            text = raw_bytes.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        for idx, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                corrupt.append(
+                    {
+                        "line_no": idx,
+                        "error": str(exc),
+                        "snippet": line[:200],
+                        "truncated_tail": (idx == len(lines) and not ends_with_newline),
+                    }
+                )
+                continue
+            if not isinstance(rec, Mapping):
+                corrupt.append(
+                    {
+                        "line_no": idx,
+                        "error": f"expected JSON object, got {type(rec).__name__}",
+                        "snippet": line[:200],
+                    }
+                )
                 continue
             rid = str(rec.get("request_id", ""))
             if rid:
-                latest[rid] = rec
+                latest[rid] = dict(rec)
+        if not ends_with_newline and not any(c.get("truncated_tail") for c in corrupt):
+            corrupt.append(
+                {
+                    "line_no": len(lines),
+                    "error": "missing_trailing_newline",
+                    "snippet": lines[-1][:200] if lines else "",
+                    "truncated_tail": True,
+                }
+            )
+        return latest, corrupt
+
+    def _load_state(self) -> dict[str, dict[str, Any]]:
+        latest, _ = self._load_state_with_diagnostics()
         return latest
+
+    def _repair_partial_state_tail_if_needed(self) -> None:
+        """Quarantine truncated/corrupted JSONL tail before appending so lines never fuse."""
+        if not self.state_path.is_file() or self.state_path.stat().st_size == 0:
+            return
+        raw_bytes = self.state_path.read_bytes()
+        ends_with_newline = raw_bytes.endswith(b"\n")
+        text = raw_bytes.decode("utf-8", errors="replace")
+        raw_lines = text.splitlines()
+        last_non_empty = ""
+        for ln in reversed(raw_lines):
+            if ln.strip():
+                last_non_empty = ln
+                break
+        last_bad = False
+        if last_non_empty:
+            try:
+                parsed_last = json.loads(last_non_empty)
+                last_bad = not isinstance(parsed_last, Mapping)
+            except json.JSONDecodeError:
+                last_bad = True
+        if ends_with_newline and not last_bad:
+            return
+
+        # Isolate corrupt/partial line(s) and rewrite valid lines cleanly with trailing newlines.
+        valid_lines: list[str] = []
+        bad_lines: list[str] = []
+        for ln in raw_lines:
+            if not ln.strip():
+                continue
+            try:
+                parsed = json.loads(ln)
+            except json.JSONDecodeError:
+                bad_lines.append(ln)
+                continue
+            if isinstance(parsed, Mapping):
+                valid_lines.append(ln)
+            else:
+                bad_lines.append(ln)
+
+        if bad_lines:
+            self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+            ts_tag = datetime.now(tz=TAIPEI_TZ).strftime("%Y%m%dT%H%M%S_%f")
+            q_path = self.quarantine_dir / f"fetch_state_corrupt_tail.{ts_tag}.{os.getpid()}.txt"
+            safe_bad = redact_secrets("\n".join(bad_lines) + "\n", self._secrets())
+            _atomic_write_bytes(q_path, safe_bad.encode("utf-8"))
+            logger.warning(
+                "Isolated %d corrupted/partial fetch_state.jsonl line(s) -> %s",
+                len(bad_lines),
+                q_path,
+            )
+
+        rebuilt = ("\n".join(valid_lines) + "\n") if valid_lines else ""
+        _atomic_write_bytes(self.state_path, rebuilt.encode("utf-8"))
 
     def _append_state(self, record: Mapping[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._repair_partial_state_tail_if_needed()
         safe_line = redact_secrets(json.dumps(dict(record), ensure_ascii=False), self._secrets())
         with self.state_path.open("a", encoding="utf-8") as fh:
             fh.write(safe_line + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+
+    def _rotate_state_for_fresh_start(self) -> Path | None:
+        """Atomically archive previous ``fetch_state.jsonl`` on fresh ``start``."""
+        if not self.state_path.is_file():
+            return None
+        ts_tag = datetime.now(tz=TAIPEI_TZ).strftime("%Y%m%dT%H%M%S_%f")
+        dest = self.state_path.parent / f"fetch_state.archived.{ts_tag}.{os.getpid()}.jsonl"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(self.state_path, dest)
+        logger.info("Archived previous fetch_state.jsonl -> %s", dest)
+        return dest
 
     def _quarantine_file(self, path: Path, request_id: str, reason: str) -> Path | None:
         if not path.is_file():
@@ -1463,7 +1905,14 @@ class StageBAcquisitionPipeline:
                 f"expected={expected_sha}, actual={actual_sha}"
             )
         try:
-            return validate_stage_b_payload(req.dataset, raw_bytes)
+            return validate_stage_b_payload(
+                req.dataset,
+                raw_bytes,
+                expected_symbol=req.symbol,
+                min_date=req.start_date,
+                max_date=req.end_date,
+                market_scope=req.security_role,
+            )
         except (SchemaDriftError, InvalidEmptyResponseError) as exc:
             raise CacheIntegrityError(
                 f"Cached schema check failed for {req.request_id}: {exc}"
@@ -1474,6 +1923,72 @@ class StageBAcquisitionPipeline:
         if self.output_dir:
             _atomic_write_json(self.output_dir / "stage_b_request_manifest.json", manifest)
 
+    def _check_manifest_freshness(
+        self,
+        manifest: Mapping[str, Any],
+        *,
+        providers_filter: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Detect stale or narrowed cached manifests against current union CSV & config."""
+        issues: list[str] = []
+        scope_summary = manifest.get("scope_summary") or {}
+
+        recorded_sha = scope_summary.get("union_csv_sha256")
+        if recorded_sha and self.union_csv.is_file():
+            actual_sha = hashlib.sha256(self.union_csv.read_bytes()).hexdigest()
+            if actual_sha != recorded_sha:
+                issues.append(
+                    f"Stale manifest: union_csv SHA-256 changed "
+                    f"(manifest={str(recorded_sha)[:12]}, current={actual_sha[:12]})"
+                )
+        elif not recorded_sha and self.union_csv.is_file():
+            # Legacy manifest without union_csv_sha256: verify constituent symbol set matches
+            try:
+                union_df = pd.read_csv(self.union_csv, dtype={"symbol": str})
+                if "symbol" in union_df.columns:
+                    union_syms = set(union_df["symbol"].astype(str).str.strip().tolist())
+                    manifest_syms = {
+                        str(s.get("symbol", "")).strip()
+                        for s in (manifest.get("securities") or [])
+                        if s.get("role")
+                        in (
+                            SecurityRole.UNIVERSE_CONSTITUENT.value,
+                            SecurityRole.BENCHMARK.value,
+                        )
+                    }
+                    if manifest_syms and union_syms != manifest_syms:
+                        issues.append(
+                            f"Stale legacy manifest: union symbols differ "
+                            f"(missing={sorted(union_syms - manifest_syms)[:5]}, "
+                            f"extra={sorted(manifest_syms - union_syms)[:5]})"
+                        )
+            except Exception as exc:
+                issues.append(f"Unable to compare legacy manifest against union_csv: {exc}")
+
+        if "include_optional_settlement" in scope_summary and (
+            bool(scope_summary["include_optional_settlement"]) != self.include_optional_settlement
+        ):
+            issues.append(
+                f"Stale manifest: include_optional_settlement mismatch "
+                f"(manifest={scope_summary['include_optional_settlement']}, "
+                f"requested={self.include_optional_settlement})"
+            )
+
+        manifest_provs = scope_summary.get("providers_filter")
+        req_provs = (
+            sorted({p.strip().lower() for p in providers_filter if p.strip()})
+            if providers_filter
+            else None
+        )
+        if manifest_provs is not None:
+            m_set = {str(p).strip().lower() for p in manifest_provs}
+            if req_provs is None or not set(req_provs).issubset(m_set):
+                issues.append(
+                    f"Narrowed/stale manifest: built with providers_filter={sorted(m_set)}, "
+                    f"but requested providers_filter={req_provs}"
+                )
+        return issues
+
     def _load_or_build_manifest(
         self,
         *,
@@ -1481,7 +1996,11 @@ class StageBAcquisitionPipeline:
         rebuild: bool = False,
     ) -> dict[str, Any]:
         if self.manifest_path.is_file() and not rebuild:
-            return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            staleness = self._check_manifest_freshness(manifest, providers_filter=providers_filter)
+            if staleness:
+                raise StageBGuardError("; ".join(staleness))
+            return manifest
         scope = load_stage_b_scope(
             self.union_csv,
             stage_a_dir=self.stage_a_dir,
@@ -1519,10 +2038,14 @@ class StageBAcquisitionPipeline:
             entries.append(
                 {
                     "request_id": rid,
+                    "source_request_id": rid,
                     "provider": r_dict["provider"],
                     "dataset": r_dict["dataset"],
                     "symbol": r_dict["symbol"],
                     "security_role": r_dict["security_role"],
+                    "market": _resolve_request_market(
+                        r_dict.get("security_role"), r_dict.get("symbol")
+                    ),
                     "start_date": r_dict["start_date"],
                     "end_date": r_dict["end_date"],
                     "capabilities": list(r_dict.get("capabilities") or ()),
@@ -1594,30 +2117,76 @@ class StageBAcquisitionPipeline:
         resume: bool = True,
         max_requests: int | None = None,
         providers_filter: Sequence[str] | None = None,
+        request_ids: Sequence[str] | None = None,
+        symbols: Sequence[str] | None = None,
+        progress_every: int = 25,
     ) -> dict[str, Any]:
         """Execute or resume Stage B raw acquisition with retry, backoff, and SHA-256."""
         manifest = self._load_or_build_manifest(providers_filter=providers_filter, rebuild=False)
-        state = self._load_state() if resume else {}
+        if resume:
+            state = self._load_state()
+        else:
+            # Archive old fetch_state.jsonl so status() and provider_coverage.json never diverge
+            # while leaving raw .json.gz cache archives untouched (AUDIT-EXP002A6B-004).
+            self._rotate_state_for_fresh_start()
+            state = {}
         allowed_providers = (
             frozenset(p.strip().lower() for p in providers_filter if p.strip())
             if providers_filter
             else None
         )
+        allowed_ids = frozenset(str(x).strip() for x in request_ids) if request_ids else None
+        allowed_syms = frozenset(str(x).strip() for x in symbols) if symbols else None
 
+        target_reqs: list[StageBRequestSpec] = []
+        for r_dict in manifest.get("requests") or []:
+            req = StageBRequestSpec.from_dict(r_dict)
+            if allowed_providers is not None and req.provider.lower() not in allowed_providers:
+                continue
+            if allowed_ids is not None and req.request_id not in allowed_ids:
+                continue
+            if allowed_syms is not None and (req.symbol is None or req.symbol not in allowed_syms):
+                continue
+            target_reqs.append(req)
+
+        total_target = len(target_reqs)
+        t_start = self._clock()
         executed = 0
         reused = 0
         succeeded_non_empty = 0
         succeeded_empty = 0
         failed = 0
         quarantined = 0
+        disk_gzip_bytes = sum(int(r.get("gzip_bytes") or 0) for r in state.values())
         interrupted = False
 
-        try:
-            for r_dict in manifest.get("requests") or []:
-                req = StageBRequestSpec.from_dict(r_dict)
-                if allowed_providers is not None and req.provider.lower() not in allowed_providers:
-                    continue
+        def _log_progress(force: bool = False) -> None:
+            done = reused + succeeded_non_empty + succeeded_empty + failed
+            if not force and (progress_every <= 0 or executed % progress_every != 0):
+                return
+            elapsed = max(0.0, self._clock() - t_start)
+            remaining = max(0, total_target - done)
+            rate = executed / elapsed if elapsed > 0 and executed > 0 else 0.0
+            eta_min = (remaining / rate / 60.0) if rate > 0 else None
+            eta_str = f"{eta_min:.1f}m" if eta_min is not None else "n/a"
+            logger.info(
+                "Stage B progress: completed=%d/%d remaining=%d reused=%d ok=%d empty=%d "
+                "failed=%d quarantined=%d elapsed=%.1fs eta=%s disk_gzip_bytes=%d",
+                done,
+                total_target,
+                remaining,
+                reused,
+                succeeded_non_empty,
+                succeeded_empty,
+                failed,
+                quarantined,
+                elapsed,
+                eta_str,
+                disk_gzip_bytes,
+            )
 
+        try:
+            for req in target_reqs:
                 prev = state.get(req.request_id)
                 if (
                     resume
@@ -1655,6 +2224,7 @@ class StageBAcquisitionPipeline:
                 rec = self._execute_single_request(req)
                 self._append_state(rec)
                 state[req.request_id] = rec
+                disk_gzip_bytes += int(rec.get("gzip_bytes") or 0)
 
                 st = rec["status"]
                 if st == RequestStatus.SUCCEEDED_NON_EMPTY.value:
@@ -1663,21 +2233,30 @@ class StageBAcquisitionPipeline:
                     succeeded_empty += 1
                 else:
                     failed += 1
+
+                _log_progress(force=False)
+                if executed % 25 == 0:
+                    self._rebuild_coverage(manifest, state)
         except KeyboardInterrupt:
             interrupted = True
             logger.warning("Stage B acquisition interrupted cleanly; state flushed for resume.")
         finally:
+            _log_progress(force=True)
             self._rebuild_coverage(manifest, state)
 
+        elapsed_total = max(0.0, self._clock() - t_start)
         return {
             "mode": "RESUME" if resume else "START",
             "interrupted": interrupted,
+            "target_requests": total_target,
             "requests_executed": executed,
             "cache_reused": reused,
             "succeeded_non_empty": succeeded_non_empty,
             "succeeded_empty": succeeded_empty,
             "failed": failed,
             "quarantined_and_refetched": quarantined,
+            "elapsed_seconds": round(elapsed_total, 2),
+            "archived_gzip_disk_bytes_total": disk_gzip_bytes,
             "rate_limiter_wait_seconds": {
                 k: round(v.total_wait_seconds, 3) for k, v in self.rate_limiters.items()
             },
@@ -1701,12 +2280,9 @@ class StageBAcquisitionPipeline:
                 last_http_status = resp.status_code
                 if resp.status_code in _RETRYABLE_HTTP_STATUS:
                     ra_raw = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
-                    ra_val: float | None = None
-                    if ra_raw is not None:
-                        try:
-                            ra_val = float(ra_raw)
-                        except ValueError:
-                            ra_val = None
+                    ra_val = _parse_retry_after_header(ra_raw)
+                    if ra_val is None and resp.status_code == 402:
+                        ra_val = 60.0
                     raise TransportError(
                         f"HTTP {resp.status_code} for {req.request_id}",
                         http_status=resp.status_code,
@@ -1718,7 +2294,40 @@ class StageBAcquisitionPipeline:
                         f"Non-200 HTTP status={resp.status_code} for {req.request_id}"
                     )
 
-                validation = validate_stage_b_payload(req.dataset, resp.body_bytes)
+                # FinMind may return HTTP 200 with retryable JSON status (e.g., 402/429/5xx).
+                if req.provider == "finmind" and resp.body_bytes:
+                    try:
+                        fm_obj = json.loads(resp.body_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        fm_obj = None
+                    if isinstance(fm_obj, Mapping) and "status" in fm_obj:
+                        try:
+                            fm_status = int(fm_obj.get("status"))
+                        except (TypeError, ValueError):
+                            fm_status = None
+                        if fm_status in _RETRYABLE_HTTP_STATUS:
+                            ra_raw = resp.headers.get("retry-after") or resp.headers.get(
+                                "Retry-After"
+                            )
+                            ra_val = _parse_retry_after_header(ra_raw)
+                            if ra_val is None and fm_status == 402:
+                                ra_val = 60.0
+                            fm_msg = redact_secrets(str(fm_obj.get("msg", "")), self._secrets())
+                            raise TransportError(
+                                f"FinMind JSON status={fm_status} for {req.request_id}: {fm_msg}",
+                                http_status=fm_status,
+                                retry_after_seconds=ra_val,
+                                retryable=True,
+                            )
+
+                validation = validate_stage_b_payload(
+                    req.dataset,
+                    resp.body_bytes,
+                    expected_symbol=req.symbol,
+                    min_date=req.start_date,
+                    max_date=req.end_date,
+                    market_scope=req.security_role,
+                )
                 raw_sha = hashlib.sha256(resp.body_bytes).hexdigest()
                 gz_bytes = gzip.compress(resp.body_bytes, compresslevel=6, mtime=0)
                 gz_path = self._raw_path_for(req)
@@ -1831,40 +2440,91 @@ class StageBAcquisitionPipeline:
             "archived_gzip_disk_bytes": disk_gzip_bytes,
         }
 
-    def validate(self, *, secrets_to_check: Sequence[str] = ()) -> dict[str, Any]:
-        """Offline integrity validation of manifest, archives, SHA-256, roles, and secrets."""
+    def validate(
+        self,
+        *,
+        secrets_to_check: Sequence[str] = (),
+        allow_incomplete: bool = False,
+        providers_filter: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Offline integrity & readiness validation with separated contract flags.
+
+        Explicitly distinguishes:
+        - ``manifest_valid``: manifest structure, guards, staleness, secret hygiene
+        - ``cache_integrity_valid``: gzip decompression, SHA-256, no quarantined/missing/corrupt
+        - ``payload_valid``: strict full-row schema, symbol & economic-date validation
+        - ``acquisition_complete``: every request succeeded (0 NOT_FETCHED/FAILED/QUARANTINED)
+        - ``coverage_complete``: ``provider_coverage.json`` agrees & has 0 incomplete entries
+        - ``normalization_ready``: all five flags above are True
+        - ``valid``: strict overall readiness flag (equals ``normalization_ready``)
+        """
         errors: list[str] = []
+        warnings: list[str] = []
+        payload_errors: list[str] = []
+        stale_manifest_errors: list[str] = []
+
         if not self.manifest_path.is_file():
             return {
                 "valid": False,
+                "manifest_valid": False,
+                "cache_integrity_valid": False,
+                "payload_valid": False,
+                "acquisition_complete": False,
+                "coverage_complete": False,
+                "normalization_ready": False,
+                "allow_incomplete": allow_incomplete,
                 "errors": [f"Manifest missing: {self.manifest_path}"],
+                "warnings": [],
+                "payload_errors": [],
+                "stale_manifest_errors": [],
             }
 
         manifest_text = self.manifest_path.read_text(encoding="utf-8")
         manifest = json.loads(manifest_text)
         m_check = validate_manifest_document(manifest)
-        errors.extend(m_check["errors"])
+        manifest_errors = list(m_check["errors"])
+
+        stale_manifest_errors = self._check_manifest_freshness(
+            manifest, providers_filter=providers_filter
+        )
+        if stale_manifest_errors:
+            manifest_errors.extend(stale_manifest_errors)
 
         check_secrets = tuple(s for s in (*self._secrets(), *secrets_to_check) if s)
         for sec in check_secrets:
             if sec in manifest_text:
-                errors.append("Secret token leaked into manifest!")
-            if self.state_path.is_file() and sec in self.state_path.read_text(encoding="utf-8"):
-                errors.append("Secret token leaked into fetch_state.jsonl!")
-            if self.coverage_path.is_file() and sec in self.coverage_path.read_text(
-                encoding="utf-8"
+                manifest_errors.append("Secret token leaked into manifest!")
+            if self.state_path.is_file() and sec in self.state_path.read_text(
+                encoding="utf-8", errors="replace"
             ):
-                errors.append("Secret token leaked into provider_coverage.json!")
+                manifest_errors.append("Secret token leaked into fetch_state.jsonl!")
+            if self.coverage_path.is_file() and sec in self.coverage_path.read_text(
+                encoding="utf-8", errors="replace"
+            ):
+                manifest_errors.append("Secret token leaked into provider_coverage.json!")
+        errors.extend(manifest_errors)
+        manifest_valid = len(manifest_errors) == 0
 
-        state = self._load_state()
+        state, corrupt_state_entries = self._load_state_with_diagnostics()
+        if corrupt_state_entries:
+            errors.append(
+                f"Corrupted/truncated fetch_state.jsonl entries: {len(corrupt_state_entries)}"
+            )
+
+        counts_by_status: dict[str, int] = {s.value: 0 for s in RequestStatus}
         verified_files = 0
         corrupt_files = 0
+        missing_files = 0
         for r_dict in manifest.get("requests") or []:
             req = StageBRequestSpec.from_dict(r_dict)
             rec = state.get(req.request_id)
-            if not rec:
-                continue
-            if rec.get("status") not in (
+            st = (
+                str(rec.get("status", RequestStatus.NOT_FETCHED.value))
+                if rec
+                else RequestStatus.NOT_FETCHED.value
+            )
+            counts_by_status[st] = counts_by_status.get(st, 0) + 1
+            if not rec or st not in (
                 RequestStatus.SUCCEEDED_NON_EMPTY.value,
                 RequestStatus.SUCCEEDED_EMPTY.value,
             ):
@@ -1873,15 +2533,147 @@ class StageBAcquisitionPipeline:
                 self._verify_cached_entry(req, rec)
                 verified_files += 1
             except CacheIntegrityError as exc:
-                corrupt_files += 1
-                errors.append(redact_secrets(str(exc), check_secrets))
+                msg = redact_secrets(str(exc), check_secrets)
+                if "Missing cached file:" in msg:
+                    missing_files += 1
+                elif "Cached schema check failed" in msg:
+                    payload_errors.append(msg)
+                else:
+                    corrupt_files += 1
+                errors.append(msg)
+
+        not_fetched_cnt = counts_by_status.get(RequestStatus.NOT_FETCHED.value, 0)
+        failed_cnt = counts_by_status.get(RequestStatus.FAILED.value, 0)
+        quarantined_cnt = counts_by_status.get(RequestStatus.QUARANTINED.value, 0)
+        total_requests = int(m_check["request_count"])
+
+        cache_integrity_valid = (
+            corrupt_files == 0
+            and missing_files == 0
+            and quarantined_cnt == 0
+            and len(corrupt_state_entries) == 0
+        )
+        payload_valid = len(payload_errors) == 0
+        acquisition_complete = (
+            total_requests > 0
+            and not_fetched_cnt == 0
+            and failed_cnt == 0
+            and quarantined_cnt == 0
+            and verified_files == total_requests
+        )
+
+        # Verify provider_coverage.json agrees with manifest & state
+        coverage_complete = False
+        if not self.coverage_path.is_file():
+            warnings.append(f"Coverage manifest missing: {self.coverage_path}")
+        else:
+            try:
+                cov_doc = json.loads(self.coverage_path.read_text(encoding="utf-8"))
+                cov_entries = cov_doc.get("entries") or []
+                cov_by_id = {str(e.get("request_id", "")): e for e in cov_entries}
+                manifest_ids = {
+                    str(r.get("request_id", "")) for r in manifest.get("requests") or []
+                }
+                cov_mismatches = 0
+                incomplete_cov = 0
+                for rid in manifest_ids:
+                    ce = cov_by_id.get(rid)
+                    if ce is None:
+                        cov_mismatches += 1
+                        continue
+                    rec = state.get(rid)
+                    exp_req_st = (
+                        str(rec.get("status", RequestStatus.NOT_FETCHED.value))
+                        if rec
+                        else RequestStatus.NOT_FETCHED.value
+                    )
+                    if str(ce.get("request_status")) != exp_req_st:
+                        cov_mismatches += 1
+                    if str(ce.get("coverage_status")) != CoverageStatus.COMPLETE.value:
+                        incomplete_cov += 1
+                if cov_mismatches > 0:
+                    errors.append(
+                        f"provider_coverage.json out of sync with fetch_state.jsonl: "
+                        f"{cov_mismatches} mismatched entries"
+                    )
+                coverage_complete = (
+                    acquisition_complete and cov_mismatches == 0 and incomplete_cov == 0
+                )
+            except (json.JSONDecodeError, OSError) as exc:
+                errors.append(f"Invalid provider_coverage.json: {exc}")
+
+        if not_fetched_cnt > 0:
+            errors.append(f"Incomplete acquisition: {not_fetched_cnt} NOT_FETCHED request(s)")
+        if failed_cnt > 0:
+            errors.append(f"Incomplete acquisition: {failed_cnt} FAILED request(s)")
+        if quarantined_cnt > 0:
+            errors.append(f"Incomplete acquisition: {quarantined_cnt} QUARANTINED request(s)")
+
+        normalization_ready = (
+            manifest_valid
+            and cache_integrity_valid
+            and payload_valid
+            and acquisition_complete
+            and coverage_complete
+        )
 
         return {
-            "valid": len(errors) == 0,
-            "manifest_request_count": m_check["request_count"],
+            "valid": normalization_ready,
+            "manifest_valid": manifest_valid,
+            "cache_integrity_valid": cache_integrity_valid,
+            "payload_valid": payload_valid,
+            "acquisition_complete": acquisition_complete,
+            "coverage_complete": coverage_complete,
+            "normalization_ready": normalization_ready,
+            "allow_incomplete": allow_incomplete,
+            "manifest_request_count": total_requests,
             "unique_request_ids": m_check["unique_request_ids"],
             "unique_dedup_keys": m_check["unique_dedup_keys"],
             "verified_cached_files": verified_files,
+            "missing_cached_files": missing_files,
             "corrupt_cached_files": corrupt_files,
+            "corrupt_state_lines": len(corrupt_state_entries),
+            "counts_by_status": counts_by_status,
+            "payload_errors": payload_errors,
+            "stale_manifest_errors": stale_manifest_errors,
+            "warnings": warnings,
             "errors": errors,
         }
+
+
+def stage_b_coverage_to_records(coverage_doc: Mapping[str, Any]) -> list[CoverageRecord]:
+    """Convert Stage B ``provider_coverage.json`` entries to market-aware ``CoverageRecord``s."""
+    records: list[CoverageRecord] = []
+    for entry in coverage_doc.get("entries") or []:
+        retrieved_raw = entry.get("retrieved_at")
+        if not retrieved_raw:
+            continue
+        req_id = str(entry.get("source_request_id") or entry.get("request_id") or "")
+        sym_raw = entry.get("symbol")
+        sym = None if sym_raw is None else str(sym_raw).strip()
+        market_raw = entry.get("market")
+        market = (
+            str(market_raw).strip().upper()
+            if market_raw is not None and str(market_raw).strip()
+            else _resolve_request_market(entry.get("security_role"), sym)
+        )
+        cov_status = CoverageStatus(str(entry.get("coverage_status", CoverageStatus.UNKNOWN.value)))
+        records.append(
+            CoverageRecord(
+                dataset="corporate_actions",
+                symbol=sym,
+                start_date=date.fromisoformat(str(entry["start_date"])),
+                end_date=date.fromisoformat(str(entry["end_date"])),
+                provider=str(entry.get("provider", "unknown")),
+                capabilities=tuple(str(c) for c in (entry.get("capabilities") or ())),
+                status=cov_status,
+                row_count=int(entry.get("row_count", 0)),
+                is_empty_authoritative=bool(entry.get("is_empty_authoritative", False)),
+                retrieved_at=datetime.fromisoformat(str(retrieved_raw)),
+                data_version=str(entry.get("schema_version") or STAGE_B_COVERAGE_SCHEMA_VERSION),
+                notes=f"dataset={entry.get('dataset')};request_status={entry.get('request_status')}",
+                market=market,
+                source_request_id=req_id or None,
+            )
+        )
+    return records

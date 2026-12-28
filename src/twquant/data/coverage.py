@@ -77,6 +77,8 @@ class CoverageRecord:
     retrieved_at: datetime
     data_version: str | None = None
     notes: str | None = None
+    market: str | None = None
+    source_request_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.end_date < self.start_date:
@@ -98,6 +100,12 @@ class CoverageRecord:
         object.__setattr__(self, "status", CoverageStatus(self.status))
         if self.symbol is not None:
             object.__setattr__(self, "symbol", str(self.symbol).strip())
+        if self.market is not None:
+            mkt = str(self.market).strip().upper()
+            object.__setattr__(self, "market", mkt if mkt else None)
+        if self.source_request_id is not None:
+            req_id = str(self.source_request_id).strip()
+            object.__setattr__(self, "source_request_id", req_id if req_id else None)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -113,6 +121,8 @@ class CoverageRecord:
             "retrieved_at": self.retrieved_at.isoformat(),
             "data_version": self.data_version,
             "notes": self.notes,
+            "market": self.market,
+            "source_request_id": self.source_request_id,
         }
 
     @classmethod
@@ -130,6 +140,12 @@ class CoverageRecord:
             retrieved_at=datetime.fromisoformat(str(payload["retrieved_at"])),
             data_version=payload.get("data_version"),
             notes=payload.get("notes"),
+            market=None if payload.get("market") is None else str(payload["market"]),
+            source_request_id=(
+                None
+                if payload.get("source_request_id") is None
+                else str(payload["source_request_id"])
+            ),
         )
 
 
@@ -265,6 +281,54 @@ def compute_coverage_sha256(records: Sequence[CoverageRecord] | None) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
 
 
+_EXPLICIT_EXCHANGE_MARKETS: frozenset[str] = frozenset({"TWSE", "TPEX", "EMERGING"})
+
+
+def _effective_record_intervals(
+    record: CoverageRecord,
+    *,
+    symbol: str,
+    required_start: date,
+    required_end: date,
+    symbol_market_segs: Sequence[tuple[date, date, str]],
+) -> tuple[tuple[date, date], ...]:
+    """Return clipped inclusive intervals where ``record`` validly covers ``symbol``.
+
+    Market-awareness contract (AUDIT-EXP002A6B-010):
+    - Symbol-specific records (``record.symbol == symbol``) always apply over their span.
+    - Bulk records (``record.symbol is None``) with ``market == "ALL_MARKET"`` apply broadly.
+    - Bulk records with exchange market (``TWSE``/``TPEX``/``EMERGING``) apply ONLY across
+      intervals where the symbol belonged to that exact exchange.
+    - Bulk records with missing (``None``) or ``"UNKNOWN"`` market NEVER default to
+      ``ALL_MARKET`` and contribute zero coverage.
+    """
+    if record.end_date < required_start or record.start_date > required_end:
+        return ()
+    rec_s = max(required_start, record.start_date)
+    rec_e = min(required_end, record.end_date)
+    if rec_e < rec_s:
+        return ()
+
+    if record.symbol is not None:
+        return ((rec_s, rec_e),) if record.symbol == symbol else ()
+
+    mkt = record.market
+    if mkt == "ALL_MARKET":
+        return ((rec_s, rec_e),)
+    if mkt in _EXPLICIT_EXCHANGE_MARKETS:
+        matched: list[tuple[date, date]] = []
+        for seg_s, seg_e, seg_m in symbol_market_segs:
+            if seg_m != mkt:
+                continue
+            ov_s = max(rec_s, seg_s)
+            ov_e = min(rec_e, seg_e)
+            if ov_s <= ov_e:
+                matched.append((ov_s, ov_e))
+        return merge_date_intervals(matched)
+    # Missing or UNKNOWN bulk market MUST NEVER implicitly cover any symbol.
+    return ()
+
+
 def evaluate_symbol_coverage(
     records: Sequence[CoverageRecord] | None,
     *,
@@ -274,13 +338,19 @@ def evaluate_symbol_coverage(
     required_end: date,
     required_capabilities: Sequence[str] = (),
     has_legacy_rows_without_metadata: bool = False,
+    symbol_market: str | None = None,
+    market_intervals: Sequence[tuple[date, date, str]] | None = None,
 ) -> CoverageAssessment:
-    """Evaluate coverage readiness for a symbol across ``[required_start, required_end]``.
+    """Evaluate market-aware coverage for a symbol across ``[required_start, required_end]``.
 
     Semantics:
     - ``records is None`` (no coverage metadata file exists): returns ``UNKNOWN`` if
       legacy rows exist without metadata, else ``NOT_FETCHED`` (never fabricates coverage).
-    - Records matching ``symbol`` OR dataset-wide ``symbol is None`` apply.
+    - Symbol-specific records (``r.symbol == symbol``) apply directly.
+    - Bulk records (``r.symbol is None``) require explicit market matching:
+      ``ALL_MARKET`` covers all symbols; exchange-scoped records (``TWSE``/``TPEX``/
+      ``EMERGING``) match only overlapping date segments from ``market_intervals`` or
+      ``symbol_market``; missing/``UNKNOWN`` bulk market NEVER defaults to ``ALL_MARKET``.
     - Empty responses (``row_count == 0``) establish coverage ONLY when
       ``is_empty_authoritative=True`` and ``status == CoverageStatus.COMPLETE``.
     - When ``required_capabilities`` is non-empty, EVERY required capability must cover
@@ -318,10 +388,48 @@ def evaluate_symbol_coverage(
             reason=reason,
         )
 
-    matching = [
-        r for r in records if r.dataset == dataset and (r.symbol is None or r.symbol == sym)
-    ]
-    if not matching:
+    sym_mkt_segs: list[tuple[date, date, str]] = []
+    if market_intervals is not None:
+        for seg_s, seg_e, seg_m in market_intervals:
+            m_norm = str(seg_m or "").strip().upper()
+            if seg_e >= seg_s and m_norm:
+                sym_mkt_segs.append((seg_s, seg_e, m_norm))
+    elif symbol_market is not None and str(symbol_market).strip():
+        sym_mkt_segs.append((required_start, required_end, str(symbol_market).strip().upper()))
+
+    matching_with_intervals: list[tuple[CoverageRecord, tuple[tuple[date, date], ...]]] = []
+    saw_unknown_market_bulk = False
+    for r in records:
+        if r.dataset != dataset:
+            continue
+        if r.symbol is None and (r.market is None or r.market == "UNKNOWN"):
+            if r.end_date >= required_start and r.start_date <= required_end:
+                saw_unknown_market_bulk = True
+            continue
+        eff_ivs = _effective_record_intervals(
+            r,
+            symbol=sym,
+            required_start=required_start,
+            required_end=required_end,
+            symbol_market_segs=sym_mkt_segs,
+        )
+        if eff_ivs:
+            matching_with_intervals.append((r, eff_ivs))
+
+    if not matching_with_intervals:
+        if saw_unknown_market_bulk:
+            return CoverageAssessment(
+                dataset=dataset,
+                symbol=sym,
+                required_start=required_start,
+                required_end=required_end,
+                required_capabilities=req_caps,
+                status=CoverageStatus.UNKNOWN,
+                covered_intervals=(),
+                missing_intervals=((required_start, required_end),),
+                missing_capabilities=req_caps,
+                reason="bulk_coverage_missing_market_scope",
+            )
         return CoverageAssessment(
             dataset=dataset,
             symbol=sym,
@@ -335,10 +443,12 @@ def evaluate_symbol_coverage(
             reason=f"symbol {sym!r} has never been fetched for {dataset!r}",
         )
 
+    matching = [r for r, _ in matching_with_intervals]
+
     # Filter records that legitimately establish coverage (complete + authoritative if empty)
     authoritative_complete = [
-        r
-        for r in matching
+        (r, ivs)
+        for r, ivs in matching_with_intervals
         if r.status == CoverageStatus.COMPLETE and (r.row_count > 0 or r.is_empty_authoritative)
     ]
     non_auth_empty = [
@@ -346,17 +456,16 @@ def evaluate_symbol_coverage(
         for r in matching
         if r.status == CoverageStatus.COMPLETE and r.row_count == 0 and not r.is_empty_authoritative
     ]
-    failed_records = [r for r in matching if r.status == CoverageStatus.FAILED]
+    failed_records = [
+        (r, ivs) for r, ivs in matching_with_intervals if r.status == CoverageStatus.FAILED
+    ]
 
     if req_caps:
         cap_intervals: dict[str, tuple[tuple[date, date], ...]] = {}
         missing_caps: list[str] = []
         for cap in req_caps:
-            cap_recs = [r for r in authoritative_complete if cap in r.capabilities]
             merged_cap = merge_date_intervals(
-                (max(required_start, r.start_date), min(required_end, r.end_date))
-                for r in cap_recs
-                if r.end_date >= required_start and r.start_date <= required_end
+                iv for r, ivs in authoritative_complete if cap in r.capabilities for iv in ivs
             )
             cap_intervals[cap] = merged_cap
             if compute_missing_intervals(required_start, required_end, merged_cap):
@@ -372,11 +481,7 @@ def evaluate_symbol_coverage(
         covered = eff_covered or ()
         missing_cap_tuple = tuple(missing_caps)
     else:
-        covered = merge_date_intervals(
-            (max(required_start, r.start_date), min(required_end, r.end_date))
-            for r in authoritative_complete
-            if r.end_date >= required_start and r.start_date <= required_end
-        )
+        covered = merge_date_intervals(iv for _, ivs in authoritative_complete for iv in ivs)
         missing_cap_tuple = ()
 
     missing_intervals = compute_missing_intervals(required_start, required_end, covered)
@@ -397,8 +502,8 @@ def evaluate_symbol_coverage(
 
     # Check whether any uncovered gap overlaps a FAILED fetch record
     has_overlapping_failure = any(
-        any(r.start_date <= me and r.end_date >= ms for ms, me in missing_intervals)
-        for r in failed_records
+        any(fs <= me and fe >= ms for fs, fe in ivs for ms, me in missing_intervals)
+        for _, ivs in failed_records
     )
     if has_overlapping_failure and not covered:
         return CoverageAssessment(

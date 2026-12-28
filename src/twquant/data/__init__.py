@@ -20,6 +20,8 @@ from twquant.data.adjustments import (
 from twquant.data.calendar import TaiwanTradingCalendar
 from twquant.data.corporate_actions import (
     CorporateActionEventType,
+    CorporateActionPitPartition,
+    CorporateActionPitStatus,
     CorporateActionValidationStatus,
     ValuationMetricStatus,
     classify_valuation_metric,
@@ -31,6 +33,7 @@ from twquant.data.corporate_actions import (
     is_event_supported_for_adjustment,
     normalize_corporate_actions_frame,
     parse_tw_par_value,
+    partition_corporate_actions_by_pit,
 )
 from twquant.data.coverage import (
     FINMIND_CORPORATE_ACTION_CAPABILITIES,
@@ -119,6 +122,8 @@ __all__ = [
     "MARKET_OPEN_TIME",
     "TRI_SEGMENT_SCHEMA_VERSION",
     "CorporateActionEventType",
+    "CorporateActionPitPartition",
+    "CorporateActionPitStatus",
     "CorporateActionValidationStatus",
     "CoverageAssessment",
     "CoverageRecord",
@@ -188,6 +193,7 @@ __all__ = [
     "parse_roc_date",
     "parse_tw_number",
     "parse_tw_par_value",
+    "partition_corporate_actions_by_pit",
     "reclassify_dataset_market_eligibility",
     "resolve_fundamental_available_at",
     "resolve_historical_market_membership",

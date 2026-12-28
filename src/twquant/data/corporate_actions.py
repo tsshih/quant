@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from enum import StrEnum
 from typing import Any
@@ -43,6 +44,34 @@ class CorporateActionValidationStatus(StrEnum):
     UNSUPPORTED_MISSING_TERMS = "UNSUPPORTED_MISSING_TERMS"
     UNSUPPORTED_EVENT_TYPE = "UNSUPPORTED_EVENT_TYPE"
     INVALID = "INVALID"
+
+
+class CorporateActionPitStatus(StrEnum):
+    """Explicit PIT verification status separating raw existence from historical visibility."""
+
+    VERIFIED_PIT = "VERIFIED_PIT"
+    UNVERIFIED_MISSING_ANNOUNCEMENT_AT = "UNVERIFIED_MISSING_ANNOUNCEMENT_AT"
+    INFERRED_AVAILABLE_AT = "INFERRED_AVAILABLE_AT"
+    UNKNOWN_AVAILABLE_AT = "UNKNOWN_AVAILABLE_AT"
+
+
+@dataclass(frozen=True)
+class CorporateActionPitPartition:
+    """Result of partitioning raw corporate actions by PIT availability without silent drops.
+
+    Fixes AUDIT-EXP002A6B-011:
+    - ``pit_verified``: events with ``available_at IS NOT NULL`` and ``available_at <= as_of``.
+    - ``pit_unverified_quarantined``: raw economic events lacking ``available_at`` (kept with
+      ``available_at = pd.NaT``, NEVER fabricated, ``pit_quarantined = True``,
+      ``return_computable = False``) so downstream returns are quarantined instead of treating
+      missing PIT evidence as zero corporate actions.
+    - ``future_excluded_count``: events strictly after ``as_of`` (never exposed).
+    """
+
+    pit_verified: pd.DataFrame
+    pit_unverified_quarantined: pd.DataFrame
+    future_excluded_count: int
+    diagnostics: dict[str, Any]
 
 
 class ValuationMetricStatus(StrEnum):
@@ -320,43 +349,12 @@ def normalize_corporate_actions_frame(
     return out
 
 
-def deduplicate_corporate_actions(
-    df: pd.DataFrame,
-    *,
-    as_of: datetime | None = None,
-) -> pd.DataFrame:
-    """Resolve PIT revisions and deduplicate multi-provider corporate actions.
-
-    Rules:
-    1. When ``as_of`` is given, restrict strictly to ``available_at IS NOT NULL``
-       and ``available_at <= as_of`` (future events and future revisions are invisible).
-    2. For each economic event ``event_id`` (same ``(symbol, event_type, ex_date)``),
-       retain the highest known ``revision``; when multiple providers report the same
-       revision, prefer official sources (``twse``/``tpex`` > ``mops`` > ``finmind``)
-       and later ``available_at`` deterministically.
-    3. Sort output deterministically by ``(symbol, ex_date, event_order_priority, event_id)``.
-    """
-    if df.empty:
-        return df.copy()
-
-    work = normalize_corporate_actions_frame(df)
-
-    # Always exclude unknown availability timestamps (NaT/None) — even when as_of is None
-    # (AUDIT-1.2B-002: unknown availability must never silently become historically available).
-    cutoff = ensure_taipei_datetime(as_of, "as_of") if as_of is not None else None
-    valid_mask: list[bool] = []
-    for raw_ts in work["available_at"]:
-        if raw_ts is None or pd.isna(raw_ts):
-            valid_mask.append(False)
-            continue
-        dt = raw_ts.to_pydatetime() if isinstance(raw_ts, pd.Timestamp) else raw_ts
-        norm_dt = ensure_taipei_datetime(dt, "available_at")
-        valid_mask.append(cutoff is None or norm_dt <= cutoff)
-    work = work[valid_mask].copy()
+def _deduplicate_normalized_frame(work: pd.DataFrame) -> pd.DataFrame:
+    """Deterministically deduplicate an already PIT-filtered normalized corporate actions frame."""
     if work.empty:
         return work.reset_index(drop=True)
 
-    # Compute deterministic authority & ordering helper keys (AUDIT-1.2B-FINAL-007)
+    work = work.copy()
     work["_source_rank"] = work["source"].map(lambda s: _SOURCE_PRIORITY.get(str(s).lower(), 99))
     work["_avail_sort"] = work["available_at"].map(
         lambda ts: (
@@ -370,7 +368,6 @@ def deduplicate_corporate_actions(
     work["_source_name"] = work["source"].fillna("").astype(str).str.lower()
     work["_source_event_id_sort"] = work["source_event_id"].fillna("").astype(str)
 
-    # Log diagnostic warning if equally ranked sources conflict materially at same revision
     logger = logging.getLogger(__name__)
     for ev_id, grp in work.groupby("event_id", sort=False):
         if len(grp) < 2:
@@ -398,9 +395,6 @@ def deduplicate_corporate_actions(
                     ratio_vals,
                 )
 
-    # Total deterministic ordering so the preferred record comes LAST within each event_id group:
-    # higher revision wins -> lower _source_rank wins -> later available_at wins ->
-    # deterministic tie-breakers (source, source_event_id) ensure 100% permutation invariance.
     work = work.sort_values(
         by=[
             "event_id",
@@ -426,7 +420,7 @@ def deduplicate_corporate_actions(
         ascending=[True, True, True, True],
         kind="mergesort",
     )
-    deduped = deduped.drop(
+    return deduped.drop(
         columns=[
             "_source_rank",
             "_avail_sort",
@@ -436,7 +430,174 @@ def deduplicate_corporate_actions(
             "_date_sort",
         ]
     ).reset_index(drop=True)
-    return deduped
+
+
+def partition_corporate_actions_by_pit(
+    df: pd.DataFrame,
+    *,
+    as_of: datetime | None = None,
+) -> CorporateActionPitPartition:
+    """Partition corporate actions into PIT-verified vs missing-announcement quarantined events.
+
+    Never fabricates ``available_at`` timestamps and never leaks future events
+    (``available_at > as_of`` or quarantined events whose ``ex_date > as_of.date()``).
+    """
+    extra_cols = ["pit_status", "pit_quarantined", "return_computable"]
+    if df.empty:
+        empty = normalize_corporate_actions_frame(df)
+        for col in extra_cols:
+            empty[col] = pd.Series(dtype=object)
+        return CorporateActionPitPartition(
+            pit_verified=empty.copy(),
+            pit_unverified_quarantined=empty.copy(),
+            future_excluded_count=0,
+            diagnostics={
+                "input_rows": 0,
+                "verified_rows": 0,
+                "quarantined_unverified_rows": 0,
+                "future_excluded_rows": 0,
+            },
+        )
+
+    work = normalize_corporate_actions_frame(df)
+    cutoff = ensure_taipei_datetime(as_of, "as_of") if as_of is not None else None
+    cutoff_date = cutoff.date() if cutoff is not None else None
+
+    verified_idx: list[int] = []
+    quarantined_idx: list[int] = []
+    future_excluded = 0
+
+    for idx, row in work.iterrows():
+        raw_ts = row["available_at"]
+        if raw_ts is None or pd.isna(raw_ts):
+            ev_d = row["ex_date"] if row["ex_date"] is not None else row["effective_date"]
+            if cutoff_date is not None and isinstance(ev_d, date) and ev_d > cutoff_date:
+                future_excluded += 1
+                continue
+            quarantined_idx.append(int(idx))
+            continue
+        dt = raw_ts.to_pydatetime() if isinstance(raw_ts, pd.Timestamp) else raw_ts
+        norm_dt = ensure_taipei_datetime(dt, "available_at")
+        if cutoff is None or norm_dt <= cutoff:
+            verified_idx.append(int(idx))
+        else:
+            future_excluded += 1
+
+    ver_df = (
+        _deduplicate_normalized_frame(work.loc[verified_idx])
+        if verified_idx
+        else work.iloc[0:0].copy()
+    )
+    if not ver_df.empty:
+        ver_df["pit_status"] = CorporateActionPitStatus.VERIFIED_PIT.value
+        ver_df["pit_quarantined"] = False
+        ver_df["return_computable"] = [
+            is_event_supported_for_adjustment(
+                str(r["event_type"]),
+                str(r["validation_status"]),
+                r["cash_per_old_share"],
+                r["shares_after_per_old_share"],
+            )
+            for _, r in ver_df.iterrows()
+        ]
+    else:
+        for col in extra_cols:
+            ver_df[col] = pd.Series(dtype=object)
+
+    # Deduplicate quarantined rows while excluding any event_id resolved by a PIT-verified row
+    verified_ids = set(ver_df["event_id"].astype(str).tolist()) if not ver_df.empty else set()
+    quar_raw = work.loc[quarantined_idx] if quarantined_idx else work.iloc[0:0].copy()
+    if not quar_raw.empty and verified_ids:
+        quar_raw = quar_raw[~quar_raw["event_id"].astype(str).isin(verified_ids)].copy()
+    quar_df = (
+        _deduplicate_normalized_frame(quar_raw) if not quar_raw.empty else work.iloc[0:0].copy()
+    )
+    if not quar_df.empty:
+        quar_df["pit_status"] = CorporateActionPitStatus.UNVERIFIED_MISSING_ANNOUNCEMENT_AT.value
+        quar_df["pit_quarantined"] = True
+        quar_df["return_computable"] = False
+    else:
+        for col in extra_cols:
+            quar_df[col] = pd.Series(dtype=object)
+
+    return CorporateActionPitPartition(
+        pit_verified=ver_df,
+        pit_unverified_quarantined=quar_df,
+        future_excluded_count=future_excluded,
+        diagnostics={
+            "input_rows": len(work),
+            "verified_rows": len(ver_df),
+            "quarantined_unverified_rows": len(quar_df),
+            "future_excluded_rows": future_excluded,
+        },
+    )
+
+
+def deduplicate_corporate_actions(
+    df: pd.DataFrame,
+    *,
+    as_of: datetime | None = None,
+    preserve_unverified_pit: bool = False,
+) -> pd.DataFrame:
+    """Resolve PIT revisions and deduplicate multi-provider corporate actions.
+
+    Rules:
+    1. When ``as_of`` is given, restrict PIT-verified events strictly to
+       ``available_at IS NOT NULL`` and ``available_at <= as_of`` (future events and
+       future revisions are invisible).
+    2. When ``preserve_unverified_pit=False`` (default), unknown ``available_at`` (NaT)
+       rows are excluded to preserve strict P1.2B/P1.2B.3 PIT contracts.
+       When ``preserve_unverified_pit=True`` (AUDIT-EXP002A6B-011), missing-announcement
+       raw economic events are retained with ``available_at=NaT``,
+       ``pit_status="UNVERIFIED_MISSING_ANNOUNCEMENT_AT"``, ``pit_quarantined=True``,
+       and ``return_computable=False`` so downstream pipelines quarantine affected returns
+       instead of treating missing PIT metadata as zero corporate actions.
+    3. For each economic event ``event_id`` (same ``(symbol, event_type, ex_date)``),
+       retain the highest known ``revision``; when multiple providers report the same
+       revision, prefer official sources (``twse``/``tpex`` > ``mops`` > ``finmind``)
+       and later ``available_at`` deterministically.
+    4. Sort output deterministically by ``(symbol, ex_date, event_order_priority, event_id)``.
+    """
+    if df.empty:
+        return df.copy()
+
+    if preserve_unverified_pit:
+        part = partition_corporate_actions_by_pit(df, as_of=as_of)
+        frames = [f for f in (part.pit_verified, part.pit_unverified_quarantined) if not f.empty]
+        if not frames:
+            return part.pit_verified.copy()
+        combined = pd.concat(frames, ignore_index=True)
+        combined["_order_prio"] = combined["event_type"].map(
+            lambda t: EVENT_ORDER_PRIORITY.get(str(t), 99)
+        )
+        combined["_date_sort"] = combined["ex_date"].map(
+            lambda d: d.isoformat() if isinstance(d, date) else "9999-12-31"
+        )
+        return (
+            combined.sort_values(
+                by=["symbol", "_date_sort", "_order_prio", "event_id"],
+                ascending=[True, True, True, True],
+                kind="mergesort",
+            )
+            .drop(columns=["_order_prio", "_date_sort"])
+            .reset_index(drop=True)
+        )
+
+    work = normalize_corporate_actions_frame(df)
+
+    # Always exclude unknown availability timestamps (NaT/None) — even when as_of is None
+    # (AUDIT-1.2B-002: unknown availability must never silently become historically available).
+    cutoff = ensure_taipei_datetime(as_of, "as_of") if as_of is not None else None
+    valid_mask: list[bool] = []
+    for raw_ts in work["available_at"]:
+        if raw_ts is None or pd.isna(raw_ts):
+            valid_mask.append(False)
+            continue
+        dt = raw_ts.to_pydatetime() if isinstance(raw_ts, pd.Timestamp) else raw_ts
+        norm_dt = ensure_taipei_datetime(dt, "available_at")
+        valid_mask.append(cutoff is None or norm_dt <= cutoff)
+    work = work[valid_mask].copy()
+    return _deduplicate_normalized_frame(work)
 
 
 def infer_split_ratio_from_reference_prices(

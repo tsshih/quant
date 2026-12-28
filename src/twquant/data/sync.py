@@ -475,6 +475,15 @@ class DataSyncPipeline:
             tuple(str(s).strip() for s in symbols) if symbols is not None else (None,)
         )
 
+        prov_lower = self._provider.name.strip().lower()
+        bulk_market: str | None = None
+        if prov_lower in ("twse", "twse_official"):
+            bulk_market = "TWSE"
+        elif prov_lower in ("tpex", "tpex_official"):
+            bulk_market = "TPEX"
+        elif prov_lower == "finmind":
+            bulk_market = "ALL_MARKET"
+
         cov_records: list[CoverageRecord] = []
         for sym in target_syms:
             if processed_df is None or processed_df.empty:
@@ -499,6 +508,7 @@ class DataSyncPipeline:
                     retrieved_at=retrieved_at,
                     data_version=data_version,
                     notes=notes,
+                    market=bulk_market if sym is None else None,
                 )
             )
         self._storage.append_coverage(ds_name, cov_records, tier=StorageTier.PROCESSED)

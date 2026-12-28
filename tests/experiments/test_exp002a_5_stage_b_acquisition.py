@@ -115,10 +115,19 @@ def _valid_payload_for(url: str, params: Mapping[str, str]) -> bytes:
             }
         ).encode("utf-8")
     if "TWTB8U" in url:
-        return json.dumps({"stat": "OK", "fields": ["f"], "data": [["113/01/02"]]}).encode("utf-8")
+        return json.dumps(
+            {
+                "stat": "OK",
+                "fields": ["f"] * 9,
+                "data": [["113/01/02", "8070", "長華"] + ["0"] * 6],
+            }
+        ).encode("utf-8")
     if "exDailyQ_result.php" in url:
         return json.dumps(
-            {"tables": [{"fields": ["f"] * 15, "data": [["113/01/19", "6488"] + ["0"] * 13]}]}
+            {
+                "stat": "ok",
+                "tables": [{"fields": ["f"] * 15, "data": [["113/01/19", "6488"] + ["0"] * 13]}],
+            }
         ).encode("utf-8")
     ds = params.get("dataset", "")
     if ds == "TaiwanStockSplitPrice":
@@ -130,8 +139,9 @@ def _valid_payload_for(url: str, params: Mapping[str, str]) -> bytes:
             }
         ).encode("utf-8")
     sym = params.get("data_id", "2330")
+    ev_date = "2025-09-01" if sym == "2887I" else "2024-03-18"
     return json.dumps(
-        {"status": 200, "msg": "success", "data": [{"date": "2024-03-18", "stock_id": sym}]}
+        {"status": 200, "msg": "success", "data": [{"date": ev_date, "stock_id": sym}]}
     ).encode("utf-8")
 
 
@@ -237,7 +247,13 @@ def test_real_stage_b_dry_run_scope_matches_963_and_2887i_coverage(tmp_path: Pat
     assert res["settlement_dependencies"]["stage_a_summary"]["required_scope_rows"] == 1_989_583
 
     val = pipe.validate()
-    assert val["valid"] is True
+    assert val["manifest_valid"] is True
+    assert val["cache_integrity_valid"] is True
+    assert val["payload_valid"] is True
+    assert val["acquisition_complete"] is False
+    assert val["coverage_complete"] is False
+    assert val["normalization_ready"] is False
+    assert val["valid"] is False
 
 
 # =============================================================================
@@ -450,6 +466,7 @@ def test_http_429_retry_backoff_interrupt_resume_and_token_redaction(tmp_path: P
     target_gz.write_bytes(gzip.compress(b'{"status": 200, "msg": "success", "data": []}'))
     v_bad = pipe.validate(secrets_to_check=[secret_token])
     assert v_bad["valid"] is False
+    assert v_bad["cache_integrity_valid"] is False
     assert v_bad["corrupt_cached_files"] == 1
 
     r3 = pipe.run(resume=True, providers_filter=["finmind"])
@@ -458,7 +475,7 @@ def test_http_429_retry_backoff_interrupt_resume_and_token_redaction(tmp_path: P
     assert list((tmp_path / "sb" / "quarantine").glob("*.corrupt.gz"))
 
     # Full validation clean + ZERO secret token leakage anywhere on disk
-    v_ok = pipe.validate(secrets_to_check=[secret_token])
+    v_ok = pipe.validate(secrets_to_check=[secret_token], providers_filter=["finmind"])
     assert v_ok["valid"] is True
     for file_path in (tmp_path / "sb").rglob("*"):
         if file_path.is_file():
@@ -534,9 +551,18 @@ def test_cli_dry_run_status_validate_end_to_end(tmp_path: Path, capsys: Any) -> 
     assert st_out["completed_requests"] == 0
     assert st_out["by_status"]["NOT_FETCHED"] == st_out["total_requests"]
 
-    assert stage_b_cli.main(["validate", *common]) == 0
+    assert stage_b_cli.main(["validate", *common]) == 1
+    val_strict = json.loads(capsys.readouterr().out)
+    assert val_strict["valid"] is False
+    assert val_strict["manifest_valid"] is True
+    assert val_strict["acquisition_complete"] is False
+
+    assert stage_b_cli.main(["validate", "--allow-incomplete", *common]) == 0
     val_out = json.loads(capsys.readouterr().out)
-    assert val_out["valid"] is True
+    assert val_out["manifest_valid"] is True
+    assert val_out["cache_integrity_valid"] is True
+    assert val_out["payload_valid"] is True
+    assert val_out["acquisition_complete"] is False
 
     # Ensure CacheIntegrityError is exported & exercised on bad manifest
     with pytest.raises(CacheIntegrityError):
